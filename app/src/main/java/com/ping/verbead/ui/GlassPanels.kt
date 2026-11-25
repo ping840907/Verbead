@@ -19,9 +19,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.ColorUtils
@@ -50,41 +50,35 @@ internal fun ensureOverlayOwners(view: View) {
     }
 }
 
-private fun panelSurface(context: Context, radiusDp: Float, onBody: (Color) -> Unit): ComposeView = ComposeView(context).apply {
+private fun panelSurface(context: Context, radiusDp: Float, onBody: (Color, Color) -> Unit): ComposeView = ComposeView(context).apply {
     setContent {
         val style = UiStyleManager.currentStyle(context)
         val dark = isSystemInDarkTheme()
         val colors = rememberSeaGlassColorScheme(
             dynamicColor = true,
-            darkTheme = if (style == UiStyle.EXPRESSIVE) dark else true
+            darkTheme = dark
         )
         MaterialTheme(colorScheme = colors) {
+            val cs = MaterialTheme.colorScheme
             if (style == UiStyle.EXPRESSIVE) {
-                val cs = MaterialTheme.colorScheme
-                val corner = (radiusDp * 0.58f).coerceIn(12f, 16f).dp
+                val corner = (radiusDp * 0.72f).coerceIn(14f, 20f).dp
                 val outerShape = RoundedCornerShape(corner)
-                val startColor = if (dark) lerp(cs.primaryContainer, cs.primary, 0.35f) else lerp(cs.primary, cs.primaryContainer, 0.18f)
-                val endColor = if (dark) lerp(cs.primaryContainer, Color.Black, 0.22f) else lerp(cs.primary, Color.Black, 0.16f)
-                val outerRim = if (dark) cs.primary.copy(alpha = 0.55f) else cs.primaryContainer.copy(alpha = 0.72f)
-                val body = lerp(startColor, endColor, 0.5f)
-                SideEffect { onBody(body) }
+                val body = cs.surfaceContainerLow
+                val outerRim = cs.outlineVariant.copy(alpha = if (dark) 0.44f else 0.60f)
+                SideEffect { onBody(body, cs.primary) }
                 Box(
                     Modifier
                         .fillMaxSize()
                         .clip(outerShape)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(startColor.copy(alpha = 0.96f), endColor.copy(alpha = 0.96f))
-                            )
-                        )
-                        .border(1.5.dp, outerRim, outerShape)
+                        .background(body)
+                        .border(1.dp, outerRim, outerShape)
                 )
             } else {
                 val shape = RoundedCornerShape(radiusDp.dp)
-                val cs = MaterialTheme.colorScheme
-                val body = lerp(cs.primaryContainer, Color.Black, 0.25f)
-                val palette = SeaGlassPalette(body, lerp(body, Color.White, .3f), Color.White)
-                SideEffect { onBody(body) }
+                val cardColor = lerp(cs.surface, cs.primaryContainer, 0.35f)
+                val body = cardColor.copy(alpha = 0.84f)
+                val palette = SeaGlassPalette(body, lerp(cardColor, Color.White, .3f), Color.White)
+                SideEffect { onBody(cardColor, cs.primary) }
                 SeaGlassMaterialTheme(style = PanelRecipe, shape = SeaGlassShape.Capsule) {
                     Box(Modifier.fillMaxSize().clip(shape).seaGlass(palette = palette))
                 }
@@ -95,10 +89,11 @@ private fun panelSurface(context: Context, radiusDp: Float, onBody: (Color) -> U
 
 /**
  * Floating capsule menu / preview text follow the panel body: dark content on a light body,
- * white on a dark one. (Frosted popup windows keep their own fixed colours.)
+ * white on a dark one. Selected capsule indicator follows Material You [accent].
  */
-private fun tintPanelContent(root: ViewGroup, body: Color) {
+private fun tintPanelContent(root: ViewGroup, body: Color, accent: Color) {
     val tint = panelContentTint(body)
+    val accentTint = android.content.res.ColorStateList.valueOf(accent.toArgb())
     fun walk(v: View) {
         if (v is ComposeView) return
         when (v) {
@@ -106,7 +101,7 @@ private fun tintPanelContent(root: ViewGroup, body: Color) {
             is android.widget.ImageView -> v.imageTintList = tint
             else -> {
                 val name = if (v.id != View.NO_ID) runCatching { v.resources.getResourceEntryName(v.id) }.getOrNull() else null
-                if (name?.startsWith("indicator_capsule") == true) v.backgroundTintList = tint
+                if (name?.startsWith("indicator_capsule") == true) v.backgroundTintList = accentTint
             }
         }
         if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
@@ -175,7 +170,7 @@ class GlassFrameLayout @JvmOverloads constructor(
 
     private val radiusDp = radiusOf(context, attrs, 18f)
     private val frosted = frostedOf(context, attrs)
-    private val glass: ComposeView = panelSurface(context, radiusDp) { body -> tintPanelContent(this, body) }
+    private val glass: ComposeView = panelSurface(context, radiusDp) { body, accent -> tintPanelContent(this, body, accent) }
 
     init {
         clipChildren = false
@@ -229,7 +224,7 @@ class GlassLinearLayout @JvmOverloads constructor(
 
     private val radiusDp = radiusOf(context, attrs, 20f)
     private val frosted = frostedOf(context, attrs)
-    private val glass: ComposeView = panelSurface(context, radiusDp) { body -> tintPanelContent(this, body) }
+    private val glass: ComposeView = panelSurface(context, radiusDp) { body, accent -> tintPanelContent(this, body, accent) }
 
     init {
         clipChildren = false

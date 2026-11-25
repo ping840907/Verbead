@@ -209,9 +209,9 @@ object ExpressiveStyleModule : UiStyleModule {
         val d = view.resources.displayMetrics.density
         view.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = 12f * d
-            setColor(0x38FFFFFF)
-            setStroke((1.5f * d).toInt().coerceAtLeast(1), 0x99FFFFFF.toInt())
+            cornerRadius = 14f * d
+            setColor(0x30FFFFFF)
+            setStroke((1.5f * d).toInt().coerceAtLeast(1), 0x88FFFFFF.toInt())
         }
     }
 

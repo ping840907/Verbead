@@ -170,7 +170,11 @@ class FloatingBubbleService : Service(), LifecycleOwner {
     private val lifecycleRegistry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = lifecycleRegistry
 
-    private val themedCtx by lazy { ContextThemeWrapper(this, R.style.Theme_Verbead) }
+    private val themedCtx: ContextThemeWrapper by lazy {
+        val base = ContextThemeWrapper(this, R.style.Theme_Verbead)
+        val dynamic = com.google.android.material.color.DynamicColors.wrapContextIfAvailable(base)
+        (dynamic as? ContextThemeWrapper) ?: ContextThemeWrapper(dynamic, 0)
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val voice by lazy {
         VoiceInputController(this, scope, mainHandler, object : VoiceInputController.Host {
@@ -708,6 +712,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             layoutFlag,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -839,6 +844,14 @@ class FloatingBubbleService : Service(), LifecycleOwner {
     }
 
     private fun getStatusBarHeight(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val insets = windowManager.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(
+                    android.view.WindowInsets.Type.statusBars() or
+                        android.view.WindowInsets.Type.displayCutout()
+                )
+            if (insets.top > 0) return insets.top
+        }
         val resId = resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (resId > 0) resources.getDimensionPixelSize(resId) else (24 * resources.displayMetrics.density).toInt()
     }
@@ -863,11 +876,11 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
 
     /**
-     * 懸浮球頂部邊界限制 (保留邊界安全間距，選單則不受此限制)。
+     * 懸浮球頂部邊界限制：避開狀態列與頂部挖孔並保留安全間距，選單則不受此限制。
      */
     private fun getMinY(): Int {
         val density = resources.displayMetrics.density
-        return (8 * density).toInt()
+        return getStatusBarHeight() + (8 * density).toInt()
     }
 
     /**
@@ -1533,6 +1546,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                     layoutFlag,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                         WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                         WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.TRANSLUCENT
                 ).apply {
@@ -1634,6 +1648,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             layoutFlag,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -2715,6 +2730,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
