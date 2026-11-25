@@ -524,6 +524,16 @@
     <!-- language tags -->
     <string name="language_tag_multilingual">多言語</string>
     <string name="floating_screen_ocr_desc">画面のOCR</string>
+    <string name="floating_screen_barcode_desc">画面バーコード読み取り</string>
+    <string name="scanner_snapshot_detecting">バーコードを検出中…</string>
+    <string name="scanner_overlay_no_barcode_found">バーコードが見つかりません。回転して再試行するか閉じてください</string>
+    <string name="scanner_overlay_hint_select_count">%1$d 件のバーコードを検出。タップで選択、ダブルタップで入力</string>
+    <string name="scanner_overlay_hint_select">バーコード枠をタップで選択、ダブルタップで入力</string>
+    <string name="scanner_overlay_selected_preview">選択中: %1$s</string>
+    <string name="scanner_overlay_selected_count">%1$d 件のバーコードを選択中</string>
+    <string name="scanner_snapshot_confirm_one">バーコードを入力</string>
+    <string name="scanner_snapshot_confirm_many">%1$d 件のバーコードを入力</string>
+    <string name="scanner_overlay_rotated_redetecting">回転しました、再検出中…</string>
     <string name="toast_screen_capture_failed">画面のキャプチャに失敗しました。Verbead のユーザー補助サービスを有効にしてください（Android 11 以上）</string>
     <string name="settings_ocr_korean_title">韓国語の文字認識</string>
     <string name="settings_ocr_korean_desc">任意。メインモデルが韓国語を読めないときだけ追加で認識します。中国語・英語の速度には影響しません</string>

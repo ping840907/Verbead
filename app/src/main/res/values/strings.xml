@@ -537,6 +537,16 @@
     <!-- language tags -->
     <string name="language_tag_multilingual">Multilingual</string>
     <string name="floating_screen_ocr_desc">Screen OCR</string>
+    <string name="floating_screen_barcode_desc">Screen barcode scan</string>
+    <string name="scanner_snapshot_detecting">Detecting barcodes…</string>
+    <string name="scanner_overlay_no_barcode_found">No barcode detected. Tap rotate or close.</string>
+    <string name="scanner_overlay_hint_select_count">Found %1$d barcode(s) — tap to select, double-tap to fill</string>
+    <string name="scanner_overlay_hint_select">Tap a barcode box to select, double-tap to fill</string>
+    <string name="scanner_overlay_selected_preview">Selected: %1$s</string>
+    <string name="scanner_overlay_selected_count">%1$d barcodes selected</string>
+    <string name="scanner_snapshot_confirm_one">Fill barcode</string>
+    <string name="scanner_snapshot_confirm_many">Fill %1$d barcodes</string>
+    <string name="scanner_overlay_rotated_redetecting">Rotated, re-detecting barcodes…</string>
     <string name="toast_screen_capture_failed">Screen capture failed. Enable the Verbead accessibility service (Android 11+)</string>
     <string name="settings_ocr_korean_title">Korean text recognition</string>
     <string name="settings_ocr_korean_desc">Optional. Used only when the main model cannot read Korean text, so Chinese and English stay fast</string>

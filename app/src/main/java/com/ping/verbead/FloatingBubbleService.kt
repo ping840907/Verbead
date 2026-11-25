@@ -292,6 +292,8 @@ class FloatingBubbleService : Service(), LifecycleOwner {
     private lateinit var scannerOverlayController: ScannerOverlayController
     private val isScannerModeActive: Boolean
         get() = ::scannerOverlayController.isInitialized && scannerOverlayController.isActive
+    private val isScannerSnapshotActive: Boolean
+        get() = ::scannerOverlayController.isInitialized && scannerOverlayController.isSnapshotActive
     private val isScannerEnlarged: Boolean
         get() = ::scannerOverlayController.isInitialized && scannerOverlayController.isEnlarged
         // OCR Window & Snapshot
@@ -487,6 +489,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             context = themedCtx,
             lifecycleOwner = this,
             windowManager = windowManager,
+            scope = scope,
             listener = object : ScannerOverlayController.Listener {
                 override fun onBarcodeDetected(code: String) {
                     handleBarcodeDetected(code)
@@ -494,11 +497,17 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 override fun onScannerClosed(hideX: Boolean) {
                     checkAndHideBubbleIfKeyboardClosed(animate = true)
                 }
+                override fun onSnapshotDismissed(hideX: Boolean) {
+                    checkAndHideBubbleIfKeyboardClosed(animate = true)
+                }
                 override fun onShowXButton() {
                     showXButton()
                 }
                 override fun onHideXButton() {
                     if (state != State.PASTED) hideXButton()
+                }
+                override fun onRequestScreenCapture() {
+                    captureScreen { bmp -> scannerOverlayController.showScreenSnapshot(bmp) }
                 }
                 override fun onRequestCameraPermission() {
                     ToastUtil.show(this@FloatingBubbleService, R.string.toast_camera_permission_scan)
@@ -918,7 +927,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
     fun setBubbleVisible(visible: Boolean, animate: Boolean = true) {
         if (!::bubbleView.isInitialized) return
-        if (!visible && (state == State.RECORDING || state == State.TRANSCRIBING || state == State.PASTED || isScannerModeActive || isOcrModeActive || isOcrSnapshotActive || isPhrasesDrawerActive || isTtsPlayerActive || isCapsuleMenuShowing)) {
+        if (!visible && (state == State.RECORDING || state == State.TRANSCRIBING || state == State.PASTED || isScannerModeActive || isScannerSnapshotActive || isOcrModeActive || isOcrSnapshotActive || isPhrasesDrawerActive || isTtsPlayerActive || isCapsuleMenuShowing)) {
             return
         }
         var cameIntoView = false
@@ -946,7 +955,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 if (item.id == 0) hideXButtonImmediately()
                 if (animate) {
                     v.animate().alpha(0f).setDuration(180).withEndAction {
-                        if (state != State.RECORDING && state != State.TRANSCRIBING && !isScannerModeActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive) {
+                        if (state != State.RECORDING && state != State.TRANSCRIBING && !isScannerModeActive && !isScannerSnapshotActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive) {
                             v.visibility = View.GONE
                         } else {
                             v.alpha = 1f
@@ -987,7 +996,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             return
         }
         val isKeyboardOpen = VoiceAccessibilityService.instance?.checkKeyboardState()?.isVisible == true
-        if (!isKeyboardOpen && !isScannerModeActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive && state != State.PASTED && state != State.RECORDING && state != State.TRANSCRIBING && !isCapsuleMenuShowing) {
+        if (!isKeyboardOpen && !isScannerModeActive && !isScannerSnapshotActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive && state != State.PASTED && state != State.RECORDING && state != State.TRANSCRIBING && !isCapsuleMenuShowing) {
             setBubbleVisible(false, animate = animate)
         }
     }
@@ -1782,7 +1791,8 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         // 若被刪除的球正好是當前開啟視窗的錨點球，或者處於語音狀態，立即關閉該球所開啟的視窗/狀態
         val isDeletingActiveAnchor = activeAnchorBubble?.id == bubbleToDelete.id
         if (isDeletingActiveAnchor) {
-            if (isScannerModeActive) {
+            if (isScannerModeActive || isScannerSnapshotActive) {
+                scannerOverlayController.dismissSnapshot()
                 overlays.stopScanner()
             }
             if (isOcrModeActive || isOcrSnapshotActive) {
@@ -2121,7 +2131,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         val hiddenWidthPx = getHiddenWidthPx().toFloat()
 
         val isMultiBubble = ModelConfig.isMultiBubbleEnabled(this)
-        val allowTuck = (state == State.IDLE || state == State.SCANNING) && !isScannerModeActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive
+        val allowTuck = (state == State.IDLE || state == State.SCANNING) && !isScannerModeActive && !isScannerSnapshotActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive
         val shouldTuck = if (!allowTuck) {
             false
         } else {
@@ -2437,6 +2447,12 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 overlays.stopOcr()
                 hideXButton()
             }
+            isScannerSnapshotActive -> {
+                // 關閉條碼掃描快照與視窗
+                scannerOverlayController.dismissSnapshot()
+                overlays.stopScanner()
+                hideXButton()
+            }
             isScannerModeActive -> {
                 // 關閉條碼掃描相機視窗
                 overlays.stopScanner()
@@ -2491,7 +2507,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
      */
     private fun isUndoMode(): Boolean {
         val nothingActive = !isPhrasesDrawerActive && !isTtsPlayerActive && !isOcrSnapshotActive && !isOcrModeActive &&
-            !isScannerModeActive && state != State.RECORDING && state != State.TRANSCRIBING && state != State.LOADING
+            !isScannerSnapshotActive && !isScannerModeActive && state != State.RECORDING && state != State.TRANSCRIBING && state != State.LOADING
         return state == State.PASTED || (nothingActive && VoiceAccessibilityService.instance?.hasValidSnapshot() == true)
     }
 
@@ -2778,8 +2794,8 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         ImeSettingsActivity.instance?.syncMultiBubbleState()
     }
 
-    /** 截圖前暫時隱藏本程式所有懸浮畫面，截完立即還原，再開啟框選辨識。 */
-    private fun captureScreenForOcr() {
+    /** 截圖前暫時隱藏本程式所有懸浮畫面，截完立即還原，再交給對應辨識流程處理。 */
+    private fun captureScreen(onCaptured: (android.graphics.Bitmap) -> Unit) {
         val acc = VoiceAccessibilityService.instance
         if (acc == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             ToastUtil.show(this, R.string.toast_screen_capture_failed)
@@ -2792,10 +2808,14 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 if (bmp == null) {
                     ToastUtil.show(this, R.string.toast_screen_capture_failed)
                 } else {
-                    ocrOverlayController.showScreenSnapshot(bmp)
+                    onCaptured(bmp)
                 }
             }
         }, 250)
+    }
+
+    private fun captureScreenForOcr() {
+        captureScreen { bmp -> ocrOverlayController.showScreenSnapshot(bmp) }
     }
 
     private fun onTranscriptionDone(text: String) {

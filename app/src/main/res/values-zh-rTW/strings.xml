@@ -524,6 +524,16 @@
     <!-- language tags -->
     <string name="language_tag_multilingual">多語言</string>
     <string name="floating_screen_ocr_desc">螢幕文字辨識</string>
+    <string name="floating_screen_barcode_desc">螢幕條碼讀取</string>
+    <string name="scanner_snapshot_detecting">正在偵測條碼…</string>
+    <string name="scanner_overlay_no_barcode_found">未偵測到條碼，可旋轉畫面重試或關閉</string>
+    <string name="scanner_overlay_hint_select_count">偵測到 %1$d 個條碼，點選框選、雙擊直接填入</string>
+    <string name="scanner_overlay_hint_select">點選條碼框以選取，雙擊可直接填入</string>
+    <string name="scanner_overlay_selected_preview">已選取：%1$s</string>
+    <string name="scanner_overlay_selected_count">已選取 %1$d 個條碼</string>
+    <string name="scanner_snapshot_confirm_one">填入條碼</string>
+    <string name="scanner_snapshot_confirm_many">填入 %1$d 個條碼</string>
+    <string name="scanner_overlay_rotated_redetecting">已旋轉，重新偵測條碼中…</string>
     <string name="toast_screen_capture_failed">螢幕擷取失敗，請啟用珠璣無障礙服務（需 Android 11 以上）</string>
     <string name="settings_ocr_korean_title">韓文文字辨識</string>
     <string name="settings_ocr_korean_desc">選用。主模型讀不懂韓文時才會多辨識一次，不影響中英文速度</string>
