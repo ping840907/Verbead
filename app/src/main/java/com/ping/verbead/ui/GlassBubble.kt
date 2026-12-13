@@ -24,8 +24,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.toArgb
@@ -122,35 +120,28 @@ class GlassBubbleLayout @JvmOverloads constructor(
 
                     if (style == UiStyle.EXPRESSIVE) {
                         val corner by animateDpAsState(
-                            targetValue = if (active) 16.dp else 21.dp,
+                            targetValue = if (active) 15.dp else 20.dp,
                             animationSpec = spring(dampingRatio = 0.52f, stiffness = 380f),
                             label = "m3e-bubble-corner"
                         )
-                        val idleStart = if (dark) lerp(cs.primaryContainer, cs.primary, 0.35f) else lerp(cs.primary, cs.primaryContainer, 0.18f)
-                        val idleEnd = if (dark) lerp(cs.primaryContainer, Color.Black, 0.22f) else lerp(cs.primary, Color.Black, 0.16f)
-                        val idleRim = if (dark) cs.primary.copy(alpha = 0.55f) else cs.primaryContainer.copy(alpha = 0.72f)
-                        val activeStart = if (dark) Color(0xFFD32F2F) else Color(0xFFE53935)
-                        val activeEnd = if (dark) Color(0xFF8E1B1B) else Color(0xFFB3261E)
-                        val activeRim = Color(0xFFFF8A80).copy(alpha = 0.68f)
+                        // Clean M3E tonal surface + crisp primary hairline (matching ExpressiveStyleModule cards/buttons),
+                        // morphing to M3E recording red when active.
+                        val idleFill = cs.primaryContainer
+                        val idleStroke = cs.primary.copy(alpha = if (dark) 0.55f else 0.45f)
+                        val activeFill = if (dark) Color(0xFFC62828) else Color(0xFFD32F2F)
+                        val activeStroke = Color(0xFFFF8A80).copy(alpha = 0.78f)
 
-                        val startColor = lerp(idleStart, activeStart, mix.value)
-                        val endColor = lerp(idleEnd, activeEnd, mix.value)
-                        val outerRim = lerp(idleRim, activeRim, mix.value)
-                        // Judge by the resting colour, not the one mid-fade, or leaving the
-                        // listening state flashes white before the dark icon settles.
-                        val idleBody = lerp(idleStart, idleEnd, 0.5f)
-                        SideEffect { applyIconTint(idleBody, active); glowColor = 0 }
-                        val outerShape = RoundedCornerShape(corner)
-                        val innerShape = RoundedCornerShape((corner - 4.dp).coerceAtLeast(10.dp))
+                        val bodyColor = lerp(idleFill, activeFill, mix.value)
+                        val strokeColor = lerp(idleStroke, activeStroke, mix.value)
+                        SideEffect { applyIconTint(idleFill, active); glowColor = 0 }
+                        val shape = RoundedCornerShape(corner)
                         androidx.compose.runtime.key(generation) {
                             Box(
                                 Modifier
                                     .fillMaxSize()
-                                    .clip(outerShape)
-                                    .background(Brush.linearGradient(listOf(startColor, endColor)))
-                                    .border(1.5.dp, outerRim, outerShape)
-                                    .padding(4.dp)
-                                    .border(1.dp, Color.White.copy(alpha = 0.22f), innerShape)
+                                    .clip(shape)
+                                    .background(bodyColor)
+                                    .border(1.5.dp, strokeColor, shape)
                             )
                         }
                     } else {

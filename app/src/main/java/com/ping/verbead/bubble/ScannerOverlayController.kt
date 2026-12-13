@@ -3,12 +3,16 @@ package com.ping.verbead.bubble
 import com.ping.verbead.util.isViewAdded
 import android.annotation.SuppressLint
 import com.ping.verbead.util.allowDisplayCutout
+import com.ping.verbead.util.installOverlayBackHandler
+import com.ping.verbead.util.safeOverlayInsets
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -22,7 +26,10 @@ import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.SeekBar
+import android.widget.TextView
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -37,8 +44,14 @@ import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.card.MaterialCardView
 import com.ping.verbead.R
 import com.ping.verbead.engine.ModelConfig
+import com.ping.verbead.ocr.OcrBoxesOverlayView
 import com.ping.verbead.util.HapticUtil
 import de.markusfisch.android.zxingcpp.ZxingCpp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -52,14 +65,17 @@ class ScannerOverlayController(
     private val context: Context,
     private val lifecycleOwner: LifecycleOwner,
     private val windowManager: WindowManager,
+    private val scope: CoroutineScope,
     private val listener: Listener
 ) {
 
     interface Listener {
         fun onBarcodeDetected(code: String)
         fun onScannerClosed(hideX: Boolean)
+        fun onSnapshotDismissed(hideX: Boolean)
         fun onShowXButton()
         fun onHideXButton()
+        fun onRequestScreenCapture()
         fun onRequestCameraPermission()
     }
 
@@ -68,8 +84,18 @@ class ScannerOverlayController(
         private const val MODE_BARCODE = CapsuleMenuController.MODE_BARCODE
     }
 
+    private data class DetectedBarcode(
+        val text: String,
+        val rect: RectF
+    )
+
     private var scannerView: View? = null
     private var scannerLayoutParams: WindowManager.LayoutParams? = null
+    private var snapshotView: View? = null
+    private var snapshotLayoutParams: WindowManager.LayoutParams? = null
+    private var currentSnapshotBitmap: Bitmap? = null
+    private var snapshotDetectJob: Job? = null
+    private var snapshotBackCleanup: (() -> Unit)? = null
 
     private var currentAnchorY: Int = 0
     private var currentIsDockedOnRight: Boolean = false
@@ -77,6 +103,9 @@ class ScannerOverlayController(
     private var currentSafeBottom: Int = 0
 
     var isActive: Boolean = false
+        private set
+
+    var isSnapshotActive: Boolean = false
         private set
 
     var isEnlarged: Boolean = false
@@ -94,12 +123,21 @@ class ScannerOverlayController(
     val previewView: PreviewView?
         get() = scannerView?.findViewById(R.id.scanner_view_finder)
 
-        private val readerOptions = ZxingCpp.ReaderOptions(
+    private val readerOptions = ZxingCpp.ReaderOptions(
         tryHarder = true,
         tryRotate = true,
         tryInvert = true,
         tryDownscale = true,
         maxNumberOfSymbols = 1,
+        textMode = ZxingCpp.TextMode.PLAIN
+    )
+
+    private val snapshotReaderOptions = ZxingCpp.ReaderOptions(
+        tryHarder = true,
+        tryRotate = true,
+        tryInvert = true,
+        tryDownscale = true,
+        maxNumberOfSymbols = 0,
         textMode = ZxingCpp.TextMode.PLAIN
     )
 
@@ -144,15 +182,18 @@ class ScannerOverlayController(
 
         val maxCardSize = maxWindowWidth - (16 * density).toInt()
         val estimatedHeight = maxCardSize + (120 * density).toInt()
+        val minAllowedY = windowManager.safeOverlayInsets(context).top
         val maxAllowedY = safeBottom - estimatedHeight - (8 * density).toInt()
         // top edge level with the bubble's top edge, like the quick phrases drawer
-        val targetY = anchorY.coerceIn(0, maxOf(0, maxAllowedY))
+        val targetY = anchorY.coerceIn(minAllowedY, maxOf(minAllowedY, maxAllowedY))
 
         scannerLayoutParams = WindowManager.LayoutParams(
             scannerWidth,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             allowDisplayCutout()
@@ -166,6 +207,7 @@ class ScannerOverlayController(
         val btnScale = scanner.findViewById<android.widget.ImageView>(R.id.btn_scanner_scale)
         val btnFlash = scanner.findViewById<android.widget.ImageView>(R.id.btn_scanner_flash)
         val btnAutoEnter = scanner.findViewById<android.widget.ImageView>(R.id.btn_scanner_auto_enter)
+        val btnScreen = scanner.findViewById<android.widget.ImageView>(R.id.btn_scanner_screen)
         val sliderZoom = scanner.findViewById<SeekBar>(R.id.slider_scanner_zoom)
         val viewFinder = scanner.findViewById<PreviewView>(R.id.scanner_view_finder)
         val cardPreview = scanner.findViewById<MaterialCardView>(R.id.card_scanner_preview)
@@ -203,6 +245,11 @@ class ScannerOverlayController(
             val nextState = !ModelConfig.isOcrAutoEnterEnabled(context)
             ModelConfig.setOcrAutoEnterEnabled(context, nextState)
             btnAutoEnter.setImageResource(if (nextState) R.drawable.ic_auto_enter_on else R.drawable.ic_auto_enter_off)
+        }
+
+        btnScreen?.setOnClickListener {
+            HapticUtil.heavyClick(context)
+            listener.onRequestScreenCapture()
         }
 
         val savedZoom = ModelConfig.getCameraZoom(context, MODE_BARCODE)
@@ -341,9 +388,10 @@ class ScannerOverlayController(
 
         val maxCardSize = maxWindowWidth - (16 * density).toInt()
         val estimatedHeight = maxCardSize + (120 * density).toInt()
+        val minAllowedY = windowManager.safeOverlayInsets(context).top
         val maxAllowedY = safeBottom - estimatedHeight - (8 * density).toInt()
         // top edge level with the bubble's top edge, like the quick phrases drawer
-        val targetY = anchorY.coerceIn(0, maxOf(0, maxAllowedY))
+        val targetY = anchorY.coerceIn(minAllowedY, maxOf(minAllowedY, maxAllowedY))
         val targetGravity = if (isDockedOnRight) (Gravity.TOP or Gravity.RIGHT) else (Gravity.TOP or Gravity.LEFT)
         val targetX = bubbleWidthPx + gap
 
@@ -361,7 +409,9 @@ class ScannerOverlayController(
                 targetWidth,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 allowDisplayCutout()
@@ -429,7 +479,8 @@ class ScannerOverlayController(
         val maxCardSize = maxWindowWidth - (16 * density).toInt()
         val estimatedHeight = maxCardSize + (120 * density).toInt()
         val maxAllowedY = safeBottom - estimatedHeight - (8 * density).toInt()
-        lp.y = anchorY.coerceIn(0, maxOf(0, maxAllowedY))
+        val minAllowedY = windowManager.safeOverlayInsets(context).top
+        lp.y = anchorY.coerceIn(minAllowedY, maxOf(minAllowedY, maxAllowedY))
         lp.gravity = if (isDockedOnRight) (Gravity.TOP or Gravity.RIGHT) else (Gravity.TOP or Gravity.LEFT)
         lp.x = bubbleWidthPx + gap
         try {
@@ -449,6 +500,8 @@ class ScannerOverlayController(
         cameraExecutor?.shutdown()
         cameraExecutor = null
 
+        dismissSnapshot(hideX = false)
+
         val scanner = scannerView
         if (scanner != null && windowManager.isViewAdded(scanner)) {
             try {
@@ -459,6 +512,309 @@ class ScannerOverlayController(
         }
         scannerView = null
         isActive = false
+    }
+
+    /** 以螢幕截圖（已不含懸浮畫面）進入條碼框選讀取流程。 */
+    fun showScreenSnapshot(rawBitmap: Bitmap) {
+        val maxDim = 2560
+        val bitmap = if (rawBitmap.width > maxDim || rawBitmap.height > maxDim) {
+            val scale = maxDim.toFloat() / maxOf(rawBitmap.width, rawBitmap.height)
+            val scaled = Bitmap.createScaledBitmap(
+                rawBitmap,
+                (rawBitmap.width * scale).toInt(),
+                (rawBitmap.height * scale).toInt(),
+                true
+            )
+            if (scaled !== rawBitmap) rawBitmap.recycle()
+            scaled
+        } else {
+            rawBitmap
+        }
+        showSnapshotView(bitmap)
+    }
+
+    private fun positionToRectF(pos: ZxingCpp.Position, maxW: Int, maxH: Int): RectF {
+        val xs = intArrayOf(pos.topLeft.x, pos.topRight.x, pos.bottomRight.x, pos.bottomLeft.x)
+        val ys = intArrayOf(pos.topLeft.y, pos.topRight.y, pos.bottomRight.y, pos.bottomLeft.y)
+        val pad = 10f
+        var left = (xs.min().toFloat() - pad).coerceAtLeast(0f)
+        var top = (ys.min().toFloat() - pad).coerceAtLeast(0f)
+        var right = (xs.max().toFloat() + pad).coerceAtMost(maxW.toFloat())
+        var bottom = (ys.max().toFloat() + pad).coerceAtMost(maxH.toFloat())
+        // Ensure thin 1D barcodes remain easy to tap
+        val minSpan = 40f
+        if (right - left < minSpan) {
+            val cx = (left + right) / 2f
+            left = (cx - minSpan / 2f).coerceAtLeast(0f)
+            right = (cx + minSpan / 2f).coerceAtMost(maxW.toFloat())
+        }
+        if (bottom - top < minSpan) {
+            val cy = (top + bottom) / 2f
+            top = (cy - minSpan / 2f).coerceAtLeast(0f)
+            bottom = (cy + minSpan / 2f).coerceAtMost(maxH.toFloat())
+        }
+        return RectF(left, top, right, bottom)
+    }
+
+    private fun showSnapshotView(bitmap: Bitmap) {
+        snapshotDetectJob?.cancel()
+        currentSnapshotBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+        currentSnapshotBitmap = bitmap
+
+        if (snapshotView == null) {
+            snapshotView = LayoutInflater.from(context).inflate(R.layout.layout_ocr_snapshot, null)
+            snapshotView?.let { com.ping.verbead.ui.GlassStage.skin(it) }
+        }
+        val view = snapshotView ?: return
+        val safeInsets = windowManager.safeOverlayInsets(context)
+        view.setPadding(safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom)
+
+        snapshotLayoutParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            allowDisplayCutout()
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+        }
+
+        snapshotBackCleanup?.invoke()
+        snapshotBackCleanup = view.installOverlayBackHandler {
+            HapticUtil.click(context)
+            dismissSnapshot()
+        }
+
+        val ivSnapshot = view.findViewById<ImageView>(R.id.iv_ocr_snapshot)
+        val boxesOverlay = view.findViewById<OcrBoxesOverlayView>(R.id.view_ocr_boxes)
+        val btnClose = view.findViewById<ImageView>(R.id.btn_close_ocr)
+        val btnRotate = view.findViewById<ImageView>(R.id.btn_rotate_ocr)
+        val tvStatus = view.findViewById<TextView>(R.id.tv_ocr_status)
+        val progress = view.findViewById<ProgressBar>(R.id.progress_ocr)
+        val frameContainer = view.findViewById<View>(R.id.container_snapshot_frame)
+        val bottomBar = view.findViewById<LinearLayout>(R.id.layout_ocr_bottom_bar)
+        val btnSelectAll = view.findViewById<TextView>(R.id.btn_ocr_select_all)
+        val btnClear = view.findViewById<TextView>(R.id.btn_ocr_clear)
+        val btnConfirm = view.findViewById<TextView>(R.id.btn_ocr_confirm)
+
+        var detectedBarcodes: List<DetectedBarcode> = emptyList()
+
+        fun confirmCodes(codes: List<String>) {
+            val joined = codes.filter { it.isNotBlank() }.joinToString("\n")
+            if (joined.isBlank()) return
+            HapticUtil.heavyClick(context)
+            dismissSnapshot(hideX = false)
+            listener.onBarcodeDetected(joined)
+        }
+
+        ivSnapshot.setImageBitmap(bitmap)
+        boxesOverlay.clearBoxes()
+        bottomBar.visibility = View.GONE
+        tvStatus.text = context.getString(R.string.scanner_snapshot_detecting)
+        progress.visibility = View.VISIBLE
+
+        btnClose.setOnClickListener {
+            HapticUtil.click(context)
+            dismissSnapshot()
+        }
+
+        boxesOverlay.onSelectionChanged = { selectedIndices ->
+            val count = selectedIndices.size
+            if (count > 0) {
+                if (bottomBar.visibility != View.VISIBLE) {
+                    bottomBar.visibility = View.VISIBLE
+                    bottomBar.alpha = 0f
+                    bottomBar.translationY = 30f
+                    bottomBar.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(160)
+                        .start()
+                }
+                if (count == 1) {
+                    val text = detectedBarcodes.getOrNull(selectedIndices[0])?.text.orEmpty()
+                    val preview = if (text.length > 36) text.take(36) + "…" else text
+                    tvStatus.text = context.getString(R.string.scanner_overlay_selected_preview, preview)
+                    btnConfirm.text = context.getString(R.string.scanner_snapshot_confirm_one)
+                } else {
+                    tvStatus.text = context.getString(R.string.scanner_overlay_selected_count, count)
+                    btnConfirm.text = context.getString(R.string.scanner_snapshot_confirm_many, count)
+                }
+            } else {
+                if (bottomBar.visibility == View.VISIBLE) {
+                    bottomBar.animate()
+                        .alpha(0f)
+                        .translationY(30f)
+                        .setDuration(140)
+                        .withEndAction { bottomBar.visibility = View.GONE }
+                        .start()
+                }
+                tvStatus.text = if (detectedBarcodes.isEmpty()) {
+                    context.getString(R.string.scanner_overlay_no_barcode_found)
+                } else {
+                    context.getString(R.string.scanner_overlay_hint_select)
+                }
+            }
+        }
+
+        boxesOverlay.onQuickConfirm = { _, index ->
+            detectedBarcodes.getOrNull(index)?.let { confirmCodes(listOf(it.text)) }
+        }
+
+        btnSelectAll.setOnClickListener {
+            HapticUtil.click(context)
+            boxesOverlay.selectAll()
+        }
+
+        btnClear.setOnClickListener {
+            HapticUtil.click(context)
+            boxesOverlay.clearSelection()
+        }
+
+        btnConfirm.setOnClickListener {
+            HapticUtil.click(context)
+            val selectedRects = boxesOverlay.getSelectedBoxes().map { it.originalRect }
+            val codes = selectedRects.mapNotNull { rect ->
+                detectedBarcodes.firstOrNull { it.rect == rect }?.text
+            }
+            confirmCodes(codes)
+        }
+
+        fun startDetection(targetBitmap: Bitmap, statusPrefix: String = context.getString(R.string.scanner_snapshot_detecting)) {
+            snapshotDetectJob?.cancel()
+            detectedBarcodes = emptyList()
+            boxesOverlay.clearBoxes()
+            bottomBar.visibility = View.GONE
+            tvStatus.text = statusPrefix
+            progress.visibility = View.VISIBLE
+
+            snapshotDetectJob = scope.launch {
+                try {
+                    val found = withContext(Dispatchers.Default) {
+                        val results = ZxingCpp.readBitmap(
+                            targetBitmap,
+                            Rect(0, 0, targetBitmap.width, targetBitmap.height),
+                            0,
+                            snapshotReaderOptions
+                        ).orEmpty()
+                        results.mapNotNull { res ->
+                            val txt = res.text.trim()
+                            if (txt.isEmpty()) return@mapNotNull null
+                            DetectedBarcode(
+                                text = txt,
+                                rect = positionToRectF(res.position, targetBitmap.width, targetBitmap.height)
+                            )
+                        }
+                    }
+
+                    progress.visibility = View.GONE
+                    detectedBarcodes = found
+                    if (found.isEmpty()) {
+                        tvStatus.text = context.getString(R.string.scanner_overlay_no_barcode_found)
+                    } else {
+                        tvStatus.text = context.getString(R.string.scanner_overlay_hint_select_count, found.size)
+                        boxesOverlay.setDetectedBoxes(
+                            found.map { it.rect },
+                            targetBitmap.width,
+                            targetBitmap.height
+                        )
+                    }
+                } catch (e: Throwable) {
+                    Log.e(TAG, "Barcode snapshot detection error: ${e.message}", e)
+                    progress.visibility = View.GONE
+                    tvStatus.text = context.getString(R.string.scanner_overlay_no_barcode_found)
+                }
+            }
+        }
+
+        btnRotate?.setOnClickListener {
+            HapticUtil.click(context)
+            val current = currentSnapshotBitmap ?: return@setOnClickListener
+            if (current.isRecycled) return@setOnClickListener
+
+            val matrix = Matrix().apply { postRotate(90f) }
+            val rotated = Bitmap.createBitmap(current, 0, 0, current.width, current.height, matrix, true)
+            currentSnapshotBitmap = rotated
+            if (current !== rotated) current.recycle()
+
+            ivSnapshot.setImageBitmap(rotated)
+            startDetection(rotated, context.getString(R.string.scanner_overlay_rotated_redetecting))
+        }
+
+        frameContainer.alpha = 0f
+        frameContainer.scaleX = 0.6f
+        frameContainer.scaleY = 0.6f
+
+        try {
+            if (!windowManager.isViewAdded(view)) {
+                windowManager.addView(view, snapshotLayoutParams)
+            }
+            isSnapshotActive = true
+            listener.onShowXButton()
+
+            frameContainer.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(240)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+
+            startDetection(bitmap)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to add barcode snapshotView", e)
+        }
+    }
+
+    fun dismissSnapshot(hideX: Boolean = true) {
+        snapshotDetectJob?.cancel()
+        snapshotDetectJob = null
+        snapshotBackCleanup?.invoke()
+        snapshotBackCleanup = null
+        val view = snapshotView ?: return
+        if (!isSnapshotActive) return
+        isSnapshotActive = false
+
+        // 立即釋放焦點與觸控，避免淡出動畫期間擋住底下應用的焦點欄位
+        snapshotLayoutParams?.let { lp ->
+            lp.flags = lp.flags or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            if (windowManager.isViewAdded(view)) {
+                runCatching { windowManager.updateViewLayout(view, lp) }
+            }
+        }
+
+        if (hideX) {
+            listener.onHideXButton()
+        }
+
+        val ivSnapshot = view.findViewById<ImageView>(R.id.iv_ocr_snapshot)
+        ivSnapshot?.setImageBitmap(null)
+        currentSnapshotBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+        currentSnapshotBitmap = null
+
+        view.animate()
+            .alpha(0f)
+            .setDuration(160)
+            .withEndAction {
+                if (windowManager.isViewAdded(view)) {
+                    try {
+                        windowManager.removeView(view)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to remove barcode snapshotView", e)
+                    }
+                }
+                snapshotView = null
+                listener.onSnapshotDismissed(hideX)
+            }
+            .start()
     }
 
     @SuppressLint("ClickableViewAccessibility")

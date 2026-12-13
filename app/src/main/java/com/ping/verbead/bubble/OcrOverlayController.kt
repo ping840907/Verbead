@@ -3,6 +3,8 @@ package com.ping.verbead.bubble
 import com.ping.verbead.util.isViewAdded
 import android.annotation.SuppressLint
 import com.ping.verbead.util.allowDisplayCutout
+import com.ping.verbead.util.installOverlayBackHandler
+import com.ping.verbead.util.safeOverlayInsets
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -94,6 +96,7 @@ class OcrOverlayController(
     private var ocrSnapshotView: View? = null
     private var ocrSnapshotLayoutParams: WindowManager.LayoutParams? = null
     private var currentSnapshotBitmap: Bitmap? = null
+    private var snapshotBackCleanup: (() -> Unit)? = null
 
     var isModeActive: Boolean = false
         private set
@@ -171,15 +174,18 @@ class OcrOverlayController(
         val cardSize = ocrWidth - (16 * density).toInt()
         val maxCardSize = maxWindowWidth - (16 * density).toInt()
         val estimatedHeight = maxCardSize + (120 * density).toInt()
+        val minAllowedY = windowManager.safeOverlayInsets(context).top
         val maxAllowedY = safeBottom - estimatedHeight - (8 * density).toInt()
         // top edge level with the bubble's top edge, like the quick phrases drawer
-        val targetY = anchorY.coerceIn(0, maxOf(0, maxAllowedY))
+        val targetY = anchorY.coerceIn(minAllowedY, maxOf(minAllowedY, maxAllowedY))
 
         ocrWindowLayoutParams = WindowManager.LayoutParams(
             ocrWidth,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             allowDisplayCutout()
@@ -383,9 +389,10 @@ class OcrOverlayController(
 
         val maxCardSize = maxWindowWidth - (16 * density).toInt()
         val estimatedHeight = maxCardSize + (120 * density).toInt()
+        val minAllowedY = windowManager.safeOverlayInsets(context).top
         val maxAllowedY = safeBottom - estimatedHeight - (8 * density).toInt()
         // top edge level with the bubble's top edge, like the quick phrases drawer
-        val targetY = anchorY.coerceIn(0, maxOf(0, maxAllowedY))
+        val targetY = anchorY.coerceIn(minAllowedY, maxOf(minAllowedY, maxAllowedY))
         val targetGravity = if (isDockedOnRight) (Gravity.TOP or Gravity.RIGHT) else (Gravity.TOP or Gravity.LEFT)
         val targetX = bubbleWidthPx + gap
 
@@ -403,7 +410,9 @@ class OcrOverlayController(
                 targetWidth,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 allowDisplayCutout()
@@ -471,7 +480,8 @@ class OcrOverlayController(
         val maxCardSize = maxWindowWidth - (16 * density).toInt()
         val estimatedHeight = maxCardSize + (120 * density).toInt()
         val maxAllowedY = safeBottom - estimatedHeight - (8 * density).toInt()
-        lp.y = anchorY.coerceIn(0, maxOf(0, maxAllowedY))
+        val minAllowedY = windowManager.safeOverlayInsets(context).top
+        lp.y = anchorY.coerceIn(minAllowedY, maxOf(minAllowedY, maxAllowedY))
         lp.gravity = if (isDockedOnRight) (Gravity.TOP or Gravity.RIGHT) else (Gravity.TOP or Gravity.LEFT)
         lp.x = bubbleWidthPx + gap
         try {
@@ -540,14 +550,26 @@ class OcrOverlayController(
             ocrSnapshotView?.let { com.ping.verbead.ui.GlassStage.skin(it) }
         }
         val ocrView = ocrSnapshotView ?: return
+        val safeInsets = windowManager.safeOverlayInsets(context)
+        ocrView.setPadding(safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom)
 
         ocrSnapshotLayoutParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        ).apply { allowDisplayCutout() }
+        ).apply {
+            allowDisplayCutout()
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+        }
+
+        snapshotBackCleanup?.invoke()
+        snapshotBackCleanup = ocrView.installOverlayBackHandler {
+            HapticUtil.click(context)
+            dismissSnapshot()
+        }
 
         val ivSnapshot = ocrView.findViewById<ImageView>(R.id.iv_ocr_snapshot)
         val boxesOverlay = ocrView.findViewById<OcrBoxesOverlayView>(R.id.view_ocr_boxes)
@@ -759,9 +781,21 @@ class OcrOverlayController(
     }
 
     fun dismissSnapshot(hideX: Boolean = true) {
+        snapshotBackCleanup?.invoke()
+        snapshotBackCleanup = null
         val ocrView = ocrSnapshotView ?: return
         if (!isSnapshotActive) return
         isSnapshotActive = false
+
+        // 立即釋放焦點與觸控，避免淡出動畫期間擋住底下應用的焦點欄位
+        ocrSnapshotLayoutParams?.let { lp ->
+            lp.flags = lp.flags or
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            if (windowManager.isViewAdded(ocrView)) {
+                runCatching { windowManager.updateViewLayout(ocrView, lp) }
+            }
+        }
 
         if (hideX) {
             listener.onHideXButton()

@@ -66,7 +66,8 @@ object ModelConfig {
 
     /** A models folder that already holds at least one model (OCR or any speech model). */
     private fun holdsModels(base: File?): Boolean =
-        base != null && (File(base, OCR_DIR).exists() || AsrCatalog.models.any { File(base, it.dir).exists() })
+        base != null && (File(base, OCR_DIR).exists() || AsrCatalog.models.any { File(base, it.dir).exists() } ||
+            TtsCatalog.models.any { File(base, "$TTS_DIR/${it.dir}").exists() })
 
     fun modelsDir(context: Context): String {
         val primary = context.getExternalFilesDir("models")
@@ -738,6 +739,8 @@ object ModelConfig {
     const val BUBBLE_MODE_OCR = 1
     const val BUBBLE_MODE_BARCODE = 2
     const val BUBBLE_MODE_PHRASES = 3
+    // 4 was a mode that has since been removed; old stored orders may still contain it, so it is not reused
+    const val BUBBLE_MODE_TTS = 5
 
     const val KEY_BUBBLE_MODE_ORDER = "bubble_mode_order"
     const val KEY_BUBBLE_DISABLED_MODES = "bubble_disabled_modes"
@@ -746,7 +749,8 @@ object ModelConfig {
         BUBBLE_MODE_VOICE,
         BUBBLE_MODE_BARCODE,
         BUBBLE_MODE_OCR,
-        BUBBLE_MODE_PHRASES
+        BUBBLE_MODE_PHRASES,
+        BUBBLE_MODE_TTS
     )
 
     data class BubbleModeMeta(
@@ -780,8 +784,115 @@ object ModelConfig {
             titleRes = R.string.capsule_phrases_drawer_desc,
             shortNameRes = R.string.common_quick_phrases,
             descriptionRes = R.string.bubble_mode_meta_phrases_desc
+        ),
+        BUBBLE_MODE_TTS to BubbleModeMeta(
+            mode = BUBBLE_MODE_TTS,
+            titleRes = R.string.tts_mode_title,
+            shortNameRes = R.string.bubble_mode_meta_tts_short,
+            descriptionRes = R.string.bubble_mode_meta_tts_desc
         )
     )
+
+    // ── Read aloud ────────────────────────────────────────────────────────────
+    const val TTS_DIR = "tts"
+    private const val KEY_TTS_ENGINE = "tts_engine"
+    private const val KEY_TTS_SID_PREFIX = "tts_sid_"
+    private const val KEY_TTS_RATE = "tts_rate"
+    private const val KEY_TTS_HYBRID = "tts_hybrid"
+    private const val KEY_TTS_PAUSE = "tts_pause_level"
+    private const val KEY_TTS_CONTINUOUS = "tts_continuous"
+
+    const val TTS_PAUSE_SHORT = 0
+    const val TTS_PAUSE_NORMAL = 1
+    const val TTS_PAUSE_LONG = 2
+
+    /** How much of the standard pause between sentences each level leaves (see SpeechAudio). */
+    val TTS_PAUSE_SCALES = floatArrayOf(0.5f, 1.0f, 1.7f)
+
+    fun getTtsPauseLevel(context: Context): Int =
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .getInt(KEY_TTS_PAUSE, TTS_PAUSE_NORMAL).coerceIn(TTS_PAUSE_SHORT, TTS_PAUSE_LONG)
+
+    fun setTtsPauseLevel(context: Context, level: Int) {
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_TTS_PAUSE, level.coerceIn(TTS_PAUSE_SHORT, TTS_PAUSE_LONG)).apply()
+    }
+
+    fun ttsPauseScale(context: Context): Float = TTS_PAUSE_SCALES[getTtsPauseLevel(context)]
+
+    /** Continuous reading: when a page has been read, scroll on and read the next one. Off by default. */
+    fun isTtsContinuousEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE).getBoolean(KEY_TTS_CONTINUOUS, false)
+
+    fun setTtsContinuousEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_TTS_CONTINUOUS, enabled).apply()
+    }
+
+    /** Hybrid source: read the accessibility tree and the recognized screen together (see HybridMerger). Off by default. */
+    fun isTtsHybridEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE).getBoolean(KEY_TTS_HYBRID, false)
+
+    fun setTtsHybridEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_TTS_HYBRID, enabled).apply()
+    }
+
+    fun ttsModelDir(context: Context, model: TtsModel): File = File(File(modelsDir(context), TTS_DIR), model.dir)
+
+    fun isTtsModelReady(context: Context, model: TtsModel): Boolean = model.isInstalled(ttsModelDir(context, model))
+
+    /** The chosen read-aloud voice engine: a catalog model id, or [TtsCatalog.SYSTEM]. Falls back to the system engine when the model is gone. */
+    fun selectedTtsEngine(context: Context): String {
+        val stored = context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .getString(KEY_TTS_ENGINE, null) ?: return TtsCatalog.SYSTEM
+        val model = TtsCatalog.byId(stored) ?: return TtsCatalog.SYSTEM
+        return if (isTtsModelReady(context, model)) stored else TtsCatalog.SYSTEM
+    }
+
+    fun setSelectedTtsEngine(context: Context, id: String) {
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_TTS_ENGINE, id).apply()
+    }
+
+    /** A model that has just been downloaded becomes the voice engine, unless the user has already made a choice. */
+    fun useTtsModelIfNoneChosen(context: Context, model: TtsModel) {
+        val prefs = context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+        if (!prefs.contains(KEY_TTS_ENGINE)) prefs.edit().putString(KEY_TTS_ENGINE, model.id).apply()
+    }
+
+    /** The voice (speaker id) the user picked for [modelId], or null to use the model's default for the language. */
+    fun ttsVoiceSid(context: Context, modelId: String): Int? =
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .getInt(KEY_TTS_SID_PREFIX + modelId, -1).takeIf { it >= 0 }
+
+    fun setTtsVoiceSid(context: Context, modelId: String, sid: Int?) {
+        val e = context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE).edit()
+        if (sid == null) e.remove(KEY_TTS_SID_PREFIX + modelId) else e.putInt(KEY_TTS_SID_PREFIX + modelId, sid.coerceAtLeast(0))
+        e.apply()
+    }
+
+    fun deleteTtsModel(context: Context, model: TtsModel) {
+        ttsModelDir(context, model).deleteRecursively()
+    }
+
+    const val TTS_RATE_DEFAULT = 1.0f
+    val TTS_RATE_STEPS = listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+
+    fun getTtsRate(context: Context): Float =
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .getFloat(KEY_TTS_RATE, TTS_RATE_DEFAULT)
+
+    fun setTtsRate(context: Context, rate: Float) {
+        context.getSharedPreferences(PREF_BUBBLE_SETTINGS, Context.MODE_PRIVATE)
+            .edit().putFloat(KEY_TTS_RATE, rate).apply()
+    }
+
+    /** The speed that follows [current] in [TTS_RATE_STEPS], wrapping around. */
+    fun nextTtsRate(current: Float): Float {
+        val i = TTS_RATE_STEPS.indexOfFirst { kotlin.math.abs(it - current) < 0.01f }
+        return TTS_RATE_STEPS[(i + 1) % TTS_RATE_STEPS.size]
+    }
 
     fun getBubbleModeMeta(mode: Int): BubbleModeMeta =
         BUBBLE_MODE_METADATA[mode] ?: BUBBLE_MODE_METADATA.getValue(BUBBLE_MODE_VOICE)
