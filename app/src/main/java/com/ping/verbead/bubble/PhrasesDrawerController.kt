@@ -65,9 +65,16 @@ class PhrasesDrawerController(
     ) {
         if (isActive) return
 
-        if (phrasesDrawerView == null) {
-            phrasesDrawerView = LayoutInflater.from(context).inflate(R.layout.layout_floating_phrases_drawer, null)
-            phrasesDrawerView?.let { com.ping.verbead.ui.GlassStage.skin(it) }
+        phrasesDrawerView?.let { existing ->
+            existing.animate().cancel()
+            if (windowManager.isViewAdded(existing)) {
+                runCatching { windowManager.removeViewImmediate(existing) }
+            }
+            phrasesDrawerView = null
+            phrasesItemTouchHelper = null
+        }
+        phrasesDrawerView = LayoutInflater.from(context).inflate(R.layout.layout_floating_phrases_drawer, null).also {
+            com.ping.verbead.ui.GlassStage.skin(it)
         }
         (phrasesDrawerView as? com.ping.verbead.ui.GlassLinearLayout)?.refreshPanelStyle()
         val drawer = phrasesDrawerView ?: return
@@ -212,6 +219,7 @@ class PhrasesDrawerController(
         drawer.pivotY = (bubbleCenterY - currentTargetY).coerceIn(0f, drawerHeight)
         drawer.pivotX = if (isDockedOnRight) (drawer.width.toFloat().takeIf { it > 0f } ?: (260 * density)) else 0f
 
+        drawer.animate().cancel()
         drawer.animate()
             .alpha(0f)
             .translationX(targetTranslationX)
@@ -226,8 +234,10 @@ class PhrasesDrawerController(
                         Log.w(TAG, "Failed to remove phrasesDrawerView", e)
                     }
                 }
-                phrasesDrawerView = null
-                phrasesItemTouchHelper = null
+                if (phrasesDrawerView === drawer) {
+                    phrasesDrawerView = null
+                    phrasesItemTouchHelper = null
+                }
                 listener.onDrawerClosed(hideX)
             }
             .start()
@@ -272,6 +282,7 @@ class PhrasesDrawerController(
 
     fun destroy() {
         val drawer = phrasesDrawerView
+        drawer?.animate()?.cancel()
         if (drawer != null && windowManager.isViewAdded(drawer)) {
             try {
                 windowManager.removeView(drawer)
@@ -280,6 +291,7 @@ class PhrasesDrawerController(
             }
         }
         phrasesDrawerView = null
+        phrasesItemTouchHelper = null
         isActive = false
     }
 

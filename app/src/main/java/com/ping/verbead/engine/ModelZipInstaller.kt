@@ -51,7 +51,8 @@ object ModelZipInstaller {
         val skippedCount: Int = 0
     )
 
-    private val MODEL_ROOT_DIRS = (AsrCatalog.models.map { it.dir } + ModelConfig.OCR_DIR).distinct()
+    private val MODEL_ROOT_DIRS: List<String>
+        get() = (AsrCatalog.models.map { it.dir } + ModelConfig.OCR_DIR).distinct()
 
     /** 只解壓已知模型資料夾內的檔案，避免壓縮檔中的雜物被寫入模型目錄 */
     internal fun isModelEntry(normalizedName: String): Boolean =
@@ -180,7 +181,7 @@ object ModelZipInstaller {
             File(qwen3Dir, "conv_frontend.onnx").exists() &&
             File(qwen3Dir, "encoder.int8.onnx").exists() &&
             File(qwen3Dir, "decoder.int8.onnx").exists() &&
-            (File(qwen3Dir, "vocab.json").exists() || File(qwen3Dir, ModelConfig.QWEN3_ASR_TOKENIZER_DIR).isDirectory)
+            File(qwen3Dir, ModelConfig.QWEN3_ASR_TOKENIZER_DIR).isDirectory
 
         val xAsrDir = File(targetDir, "x_asr")
         val xAsrRestored = hasXAsrEntry &&
@@ -361,81 +362,101 @@ object ModelZipInstaller {
         val extractedEntries = mutableListOf<String>()
 
         val progressStream = ProgressInputStream(rawStream, totalSize) { _, _ -> }
+        val stagingDir = File(targetDir.parentFile ?: targetDir, ".zip_staging_${System.nanoTime()}")
+        stagingDir.deleteRecursively()
+        stagingDir.mkdirs()
+        val stagedFiles = mutableListOf<Pair<File, File>>()
 
-        ZipInputStream(BufferedInputStream(progressStream, 64 * 1024)).use { zis ->
-            val buffer = ByteArray(64 * 1024)
-            var entry = zis.nextEntry
+        try {
+            ZipInputStream(BufferedInputStream(progressStream, 64 * 1024)).use { zis ->
+                val buffer = ByteArray(64 * 1024)
+                var entry = zis.nextEntry
 
-            while (entry != null) {
-                val rawName = entry.name.replace('\\', '/').trim()
-                if (rawName.startsWith("__MACOSX/") || rawName.endsWith(".DS_Store")) {
-                    zis.closeEntry()
-                    entry = zis.nextEntry
-                    continue
-                }
+                while (entry != null) {
+                    val rawName = entry.name.replace('\\', '/').trim()
+                    if (rawName.startsWith("__MACOSX/") || rawName.endsWith(".DS_Store")) {
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                        continue
+                    }
 
-                val entryName = normalizeEntryName(rawName)
-                if (entryName.isEmpty()) {
-                    zis.closeEntry()
-                    entry = zis.nextEntry
-                    continue
-                }
+                    val entryName = normalizeEntryName(rawName)
+                    if (entryName.isEmpty()) {
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                        continue
+                    }
 
-                val outFile = File(targetDir, entryName)
-                val canonicalDest = outFile.canonicalPath
-                val canonicalTarget = targetDir.canonicalPath
-                if (!canonicalDest.startsWith(canonicalTarget + File.separator) && canonicalDest != canonicalTarget) {
-                    throw SecurityException("Illegal zip entry path (Zip Slip): $entryName")
-                }
+                    val outFile = File(targetDir, entryName)
+                    val canonicalDest = outFile.canonicalPath
+                    val canonicalTarget = targetDir.canonicalPath
+                    if (!canonicalDest.startsWith(canonicalTarget + File.separator) && canonicalDest != canonicalTarget) {
+                        throw SecurityException("Illegal zip entry path (Zip Slip): $entryName")
+                    }
 
-                if (!isModelEntry(entryName)) {
-                    skippedCount++
-                    zis.closeEntry()
-                    entry = zis.nextEntry
-                    continue
-                }
+                    if (!isModelEntry(entryName)) {
+                        skippedCount++
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                        continue
+                    }
 
-                if (entry.isDirectory) {
-                    outFile.mkdirs()
-                } else {
-                    outFile.parentFile?.mkdirs()
-                    val currentFileName = outFile.name
-                    val currentPct = if (totalSize > 0) {
-                        ((progressStream.bytesRead * 100) / totalSize).toInt().coerceIn(0, 100)
-                    } else 0
-                    onProgress(currentFileName, currentPct)
+                    val stagedFile = File(stagingDir, entryName)
+                    val canonicalStaged = stagedFile.canonicalPath
+                    val canonicalStagingRoot = stagingDir.canonicalPath
+                    if (!canonicalStaged.startsWith(canonicalStagingRoot + File.separator) && canonicalStaged != canonicalStagingRoot) {
+                        throw SecurityException("Illegal zip entry path (Zip Slip): $entryName")
+                    }
 
-                    val tempFile = File(outFile.parentFile, "${outFile.name}.tmp")
-                    FileOutputStream(tempFile).use { fos ->
-                        BufferedOutputStream(fos, 64 * 1024).use { bos ->
-                            var len: Int
-                            while (zis.read(buffer).also { len = it } > 0) {
-                                bos.write(buffer, 0, len)
-                                totalBytesExtracted += len
+                    if (entry.isDirectory) {
+                        stagedFile.mkdirs()
+                    } else {
+                        stagedFile.parentFile?.mkdirs()
+                        val currentFileName = outFile.name
+                        val currentPct = if (totalSize > 0) {
+                            ((progressStream.bytesRead * 100) / totalSize).toInt().coerceIn(0, 100)
+                        } else 0
+                        onProgress(currentFileName, currentPct)
+
+                        FileOutputStream(stagedFile).use { fos ->
+                            BufferedOutputStream(fos, 64 * 1024).use { bos ->
+                                var len: Int
+                                while (zis.read(buffer).also { len = it } > 0) {
+                                    bos.write(buffer, 0, len)
+                                    totalBytesExtracted += len
+                                }
+                                bos.flush()
                             }
-                            bos.flush()
                         }
+
+                        stagedFiles.add(stagedFile to outFile)
+                        extractedCount++
+                        extractedEntries.add(entryName)
+
+                        val updatedPct = if (totalSize > 0) {
+                            ((progressStream.bytesRead * 100) / totalSize).toInt().coerceIn(0, 100)
+                        } else 0
+                        onProgress(currentFileName, updatedPct)
                     }
 
-                    if (outFile.exists()) {
-                        outFile.delete()
-                    }
-                    if (!tempFile.renameTo(outFile)) {
-                        tempFile.copyTo(outFile, overwrite = true)
-                        tempFile.delete()
-                    }
-                    extractedCount++
-                    extractedEntries.add(entryName)
-
-                    val updatedPct = if (totalSize > 0) {
-                        ((progressStream.bytesRead * 100) / totalSize).toInt().coerceIn(0, 100)
-                    } else 0
-                    onProgress(currentFileName, updatedPct)
+                    zis.closeEntry()
+                    entry = zis.nextEntry
                 }
-
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
+
+            // Move staged files into targetDir only after the entire archive extracted cleanly.
+            for ((stagedFile, outFile) in stagedFiles) {
+                outFile.parentFile?.mkdirs()
+                if (outFile.exists()) {
+                    outFile.delete()
+                }
+                if (!stagedFile.renameTo(outFile)) {
+                    stagedFile.copyTo(outFile, overwrite = true)
+                    stagedFile.delete()
+                }
+            }
+        } finally {
+            stagingDir.deleteRecursively()
         }
         return ExtractionReport(extractedCount, totalBytesExtracted, extractedEntries, skippedCount)
     }

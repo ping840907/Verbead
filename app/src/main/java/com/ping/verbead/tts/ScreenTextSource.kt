@@ -135,7 +135,8 @@ class ScreenTextSource(private val ownPackage: String) {
     /** The lines [node] is drawn in, from where the screen says each character is; null when it cannot say (or it is one line). */
     @Suppress("DEPRECATION")
     private fun splitByCharacterBoxes(node: AccessibilityNodeInfo, text: String): List<ScreenTextItem>? {
-        val n = text.length.coerceAtMost(MAX_SPLIT_CHARS)
+        if (text.length > MAX_SPLIT_CHARS) return null
+        val n = text.length
         val args = Bundle().apply {
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, 0)
             putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, n)
@@ -145,7 +146,7 @@ class ScreenTextSource(private val ownPackage: String) {
         val boxes = raw.map { r ->
             (r as? RectF)?.let { CharBox(it.left.toInt(), it.top.toInt(), it.right.toInt(), it.bottom.toInt()) }
         }
-        return LineSplitter.split(text.substring(0, n), boxes)
+        return LineSplitter.split(text, boxes)
     }
 
     private companion object {

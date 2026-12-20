@@ -94,7 +94,7 @@
                 android:layout_height="wrap_content"
                 android:minWidth="48dp"
                 android:contentDescription="@string/tts_prev_desc"
-                android:text="−" />
+                android:text="@string/tts_voice_minus" />
 
             <com.ping.verbead.ui.GlassMaterialButton
                 android:id="@+id/btn_tts_voice_next"
@@ -104,7 +104,7 @@
                 android:layout_marginStart="8dp"
                 android:minWidth="48dp"
                 android:contentDescription="@string/tts_next_desc"
-                android:text="+" />
+                android:text="@string/tts_voice_plus" />
 
             <com.ping.verbead.ui.GlassMaterialButton
                 android:id="@+id/btn_tts_voice_preview"

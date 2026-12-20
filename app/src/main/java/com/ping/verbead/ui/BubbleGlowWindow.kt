@@ -81,7 +81,7 @@ class BubbleGlowWindow(
         runCatching { base.removeViewImmediate(glowView) }
     }
 
-    private fun syncAppearance() {
+    fun syncAppearance() {
         val ball = bubbleRoot.findViewById<GlassBubbleLayout>(R.id.btn_bubble_mic)
         val color = ball?.glowColor ?: 0
         glowView.setGlowColor(color)

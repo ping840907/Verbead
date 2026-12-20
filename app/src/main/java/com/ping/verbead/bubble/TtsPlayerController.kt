@@ -74,6 +74,7 @@ class TtsPlayerController(
 
     /** True between the tap on the bubble and the panel appearing (a screenshot may be on its way). */
     private var opening = false
+    private var openGen = 0
 
     private var view: View? = null
     private var layoutParams: WindowManager.LayoutParams? = null
@@ -120,12 +121,23 @@ class TtsPlayerController(
 
     fun open(anchorY: Int, isDockedOnRight: Boolean, screenWidth: Int, safeBottom: Int) {
         if (isActive || opening) return
+        // Clean up any view still animating out from a recent close()
+        view?.let { stale ->
+            stale.animate().cancel()
+            if (windowManager.isViewAdded(stale)) runCatching { windowManager.removeView(stale) }
+            view = null
+        }
         opening = true
+        val myGen = ++openGen
         // Read the screen before the panel exists: the panel's own text must never end up in what is read.
         val result = readSource()
         val service = VoiceAccessibilityService.instance
         if (service != null && wantsOcr(result)) {
             service.captureScreen { shot ->
+                if (myGen != openGen) {
+                    shot?.recycle()
+                    return@captureScreen
+                }
                 opening = false
                 show(anchorY, isDockedOnRight, screenWidth, safeBottom, result, shot)
             }
@@ -198,6 +210,13 @@ class TtsPlayerController(
     }
 
     fun close(hideX: Boolean = true, anchorY: Int = 0, isDockedOnRight: Boolean = false) {
+        openGen++
+        if (opening) {
+            opening = false
+            if (hideX) listener.onHideXButton()
+            listener.onPlayerClosed(hideX)
+            return
+        }
         if (!isActive) return
         isActive = false
         ocrJob?.cancel()
@@ -208,7 +227,11 @@ class TtsPlayerController(
         releaseSpeech()
         setSpeaking(false)
         if (hideX) listener.onHideXButton()
-        val root = view ?: return
+        val root = view ?: run {
+            listener.onPlayerClosed(hideX)
+            return
+        }
+        root.animate().cancel()
         val density = context.resources.displayMetrics.density
         root.animate().alpha(0f)
             .translationX(if (isDockedOnRight) 24 * density else -24 * density)
@@ -217,7 +240,7 @@ class TtsPlayerController(
                 if (windowManager.isViewAdded(root)) {
                     try { windowManager.removeView(root) } catch (e: Exception) { Log.w(TAG, "Failed to remove TTS player view", e) }
                 }
-                view = null
+                if (view === root) view = null
                 listener.onPlayerClosed(hideX)
             }
             .start()
@@ -225,6 +248,7 @@ class TtsPlayerController(
 
     /** Removes the windows at once, without animation (service shutdown). */
     fun destroy() {
+        openGen++
         isActive = false
         opening = false
         scope.cancel()
@@ -233,6 +257,7 @@ class TtsPlayerController(
         releaseSpeech()
         setSpeaking(false)
         view?.let { v ->
+            v.animate().cancel()
             if (windowManager.isViewAdded(v)) runCatching { windowManager.removeView(v) }
         }
         view = null
@@ -381,8 +406,7 @@ class TtsPlayerController(
         val gen = ++prefetchGen
         highlight.highlight(emptyList())
         if (service == null) {
-            prefetching = false
-            endReached = true
+            endOfPage()
             return
         }
         scrollStep(service, previous, gen, step = 0, before = readSource().text)
@@ -401,6 +425,7 @@ class TtsPlayerController(
             return
         }
         val settle = ScrollSettle(before)
+        val hasTreeText = before.isNotBlank()
         val started = SystemClock.uptimeMillis()
         lateinit var poll: Runnable
         poll = Runnable {
@@ -409,8 +434,10 @@ class TtsPlayerController(
             when (settle.onSample(now.text, SystemClock.uptimeMillis() - started)) {
                 ScrollSettle.Verdict.WAIT -> mainHandler.postDelayed(poll, ScrollSettle.POLL_MS)
                 ScrollSettle.Verdict.UNCHANGED -> {
-                    Log.i(TAG, "page ${pagesRead + 1}: step ${step + 1} changed nothing")
-                    if (step == 0) endOfPage() else gatherNextPage(previous, gen)
+                    Log.i(TAG, "page ${pagesRead + 1}: step ${step + 1} changed nothing (hasTreeText=$hasTreeText)")
+                    // On OCR-only screens the accessibility tree is empty before and after scrolling, so read via OCR instead of stopping.
+                    if (!hasTreeText && ocrModelReady()) gatherNextPage(previous, gen)
+                    else if (step == 0) endOfPage() else gatherNextPage(previous, gen)
                 }
                 ScrollSettle.Verdict.SETTLED -> {
                     val fresh = PageContinuation.freshShare(previous, ReadingPlan.fromLines(now.lines).sentences)
@@ -429,6 +456,7 @@ class TtsPlayerController(
     private fun endOfPage() {
         prefetching = false
         endReached = true
+        if (session?.state == TtsSession.State.FINISHED) endReading(R.string.tts_end_of_page)
     }
 
     private fun gatherNextPage(previous: List<String>, gen: Int) {
@@ -437,10 +465,21 @@ class TtsPlayerController(
         if (service != null && wantsOcr(result)) {
             // keep the panel out of the screenshot
             view?.visibility = View.INVISIBLE
-            view?.postDelayed({
+            mainHandler.postDelayed({
+                if (gen != prefetchGen || !isActive) {
+                    view?.visibility = View.VISIBLE
+                    return@postDelayed
+                }
                 service.captureScreen { shot ->
                     view?.visibility = View.VISIBLE
-                    if (shot == null || gen != prefetchGen || !isActive) { shot?.recycle(); prefetching = false; return@captureScreen }
+                    if (gen != prefetchGen || !isActive) {
+                        shot?.recycle()
+                        return@captureScreen
+                    }
+                    if (shot == null) {
+                        endOfPage()
+                        return@captureScreen
+                    }
                     prefetchJob?.cancel()
                     prefetchJob = scope.launch {
                         val outcome = recognize(shot)
@@ -588,6 +627,13 @@ class TtsPlayerController(
      * loaded (damaged files, not enough memory) the system voice takes over so the reading still happens.
      */
     private fun startEngine(preferModel: Boolean, from: Int) {
+        // Shut down any previous in-flight engine/session before replacing references.
+        session?.stop()
+        session = null
+        engine?.shutdown()
+        engine = null
+        engineReady = false
+
         val model = if (preferModel) TtsCatalog.byId(ModelConfig.selectedTtsEngine(context)) else null
         val eng: TtsEngine = if (model != null) {
             SherpaTtsEngine(model, ModelConfig.ttsModelDir(context, model), sidFor = { lang ->
@@ -600,7 +646,10 @@ class TtsPlayerController(
         val s = TtsSession(eng, sessionListener)
         session = s
         eng.init(s) { ok ->
-            if (!isActive || session !== s) return@init
+            if (!isActive || session !== s) {
+                eng.shutdown()
+                return@init
+            }
             if (!ok) {
                 eng.shutdown()
                 engine = null
@@ -609,6 +658,7 @@ class TtsPlayerController(
                     setStatus(R.string.tts_model_failed)
                     startEngine(preferModel = false, from = from)
                 } else {
+                    focus?.release()
                     setStatus(R.string.tts_unavailable)
                 }
                 return@init
@@ -648,7 +698,7 @@ class TtsPlayerController(
                     setStatus(R.string.tts_unavailable); focus?.release(); highlight.highlight(emptyList()); setSpeaking(false)
                 }
                 TtsSession.State.SPEAKING -> { showProgress(pages.local(session?.index ?: 0)); focus?.acquire(); setSpeaking(true) }
-                TtsSession.State.PAUSED, TtsSession.State.IDLE -> setSpeaking(false)
+                TtsSession.State.PAUSED, TtsSession.State.IDLE -> { focus?.release(); setSpeaking(false) }
             }
         }
 
@@ -688,7 +738,7 @@ class TtsPlayerController(
         btnPlay?.setOnClickListener {
             HapticUtil.click(context)
             val s = session
-            if (s == null || !engineReady) startSpeaking() else s.toggle()
+            if (s == null || !engineReady || s.state == TtsSession.State.FINISHED) startSpeaking() else s.toggle()
         }
         root.findViewById<View>(R.id.btn_tts_prev).setOnClickListener {
             HapticUtil.click(context)
@@ -731,7 +781,11 @@ class TtsPlayerController(
         if (service != null && wantsOcr(result)) {
             // keep the panel out of the screenshot; the cleared highlight needs a frame to disappear
             view?.visibility = View.INVISIBLE
-            view?.postDelayed({
+            mainHandler.postDelayed({
+                if (!isActive) {
+                    view?.visibility = View.VISIBLE
+                    return@postDelayed
+                }
                 service.captureScreen { shot ->
                     view?.visibility = View.VISIBLE
                     if (isActive) onSource(result, shot) else shot?.recycle()
@@ -747,7 +801,7 @@ class TtsPlayerController(
         if (highlight.isPicking) {
             highlight.stopPick()
             setStatus(null)
-            session?.let { showProgress(it.index) }
+            session?.let { showProgress(pages.local(it.index)) }
             return
         }
         if (!plan.hasPositions) return
@@ -758,7 +812,7 @@ class TtsPlayerController(
             },
             onCancel = {
                 setStatus(null)
-                session?.let { showProgress(it.index) }
+                session?.let { showProgress(pages.local(it.index)) }
             }
         )
     }

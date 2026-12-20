@@ -19,6 +19,8 @@ import kotlinx.coroutines.withContext
 class SherpaOfflineEngine(private val context: Context, val model: AsrModel) : FinalEngine {
 
     @Volatile private var recognizer: OfflineRecognizer? = null
+    @Volatile private var released = false
+    private val nativeLock = Any()
     private val loadMutex = Mutex()
 
     override val loadedHotwords: String get() = ""
@@ -29,15 +31,29 @@ class SherpaOfflineEngine(private val context: Context, val model: AsrModel) : F
         if (isLoaded()) return@withLock EngineLoadResult(true, provider = "cpu")
         withContext(Dispatchers.IO) {
             val dir = ModelConfig.asrModelDir(context, model)
+            released = false
             var lastError: Throwable? = null
             for (provider in model.providers) {
                 try {
-                    recognizer = OfflineRecognizer(
+                    val created = OfflineRecognizer(
                         config = OfflineRecognizerConfig(
                             featConfig = FeatureConfig(sampleRate = ModelConfig.ASR_SAMPLE_RATE, featureDim = 80),
                             modelConfig = buildModelConfig(dir, provider),
                         )
                     )
+                    val committed = synchronized(nativeLock) {
+                        if (released) {
+                            runCatching { created.release() }
+                            false
+                        } else {
+                            recognizer = created
+                            true
+                        }
+                    }
+                    if (!committed) {
+                        Log.i(TAG, "Load of ${model.id} discarded because engine was released during init")
+                        return@withContext EngineLoadResult(false, error = "Released during load")
+                    }
                     Log.i(TAG, "Loaded ${model.id} on $provider")
                     return@withContext EngineLoadResult(true, provider = provider)
                 } catch (ex: Throwable) {
@@ -96,8 +112,11 @@ class SherpaOfflineEngine(private val context: Context, val model: AsrModel) : F
     }
 
     override fun release() {
-        recognizer?.release()
-        recognizer = null
+        synchronized(nativeLock) {
+            released = true
+            recognizer?.release()
+            recognizer = null
+        }
     }
 
     override suspend fun transcribe(samples: FloatArray): String = withContext(Dispatchers.IO) {
@@ -117,7 +136,7 @@ class SherpaOfflineEngine(private val context: Context, val model: AsrModel) : F
             }
         } catch (ex: Exception) {
             Log.e(TAG, "transcribe error: ${ex.message}", ex)
-            ""
+            throw ex
         }
     }
 

@@ -2,7 +2,9 @@ package com.ping.verbead.engine
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -64,22 +66,29 @@ class ModelDownloader(private val context: Context? = null) {
                 stagingDir.mkdirs()
 
                 val ctx = context ?: throw IllegalStateException("Context is required for archive download")
-                val archiveFile = File(ctx.cacheDir, "model_download.tar.bz2")
-                downloadFile(target.archiveUrl, archiveFile, target.archiveSha256) { done, total ->
-                    val pct = if (total > 0) ((done * 90) / total).toInt() else -1
-                    onProgress(Progress(Stage.DOWNLOADING, pct))
-                }
-                extractTarBz2(archiveFile, stagingDir) { fraction, currentFile ->
-                    onProgress(Progress(Stage.EXTRACTING, (fraction * 100).toInt().coerceIn(0, 100), detail = currentFile))
-                }
-                archiveFile.delete()
-                AsrCatalog.byId(target.engine)?.let { verifyCatalogFiles(it, stagingDir) }
-                TtsCatalog.byId(target.engine)?.let { m ->
-                    if (!m.isInstalled(stagingDir)) throw IOException("Model files incomplete or corrupt (${m.name}); re-download required")
-                }
+                val safeName = target.engine.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val archiveFile = File(ctx.cacheDir, "download_${safeName}.tar.bz2")
+                try {
+                    downloadFile(target.archiveUrl, archiveFile, target.archiveSha256) { done, total ->
+                        val pct = if (total > 0) ((done * 90) / total).toInt() else -1
+                        onProgress(Progress(Stage.DOWNLOADING, pct))
+                    }
+                    extractTarBz2(archiveFile, stagingDir) { fraction, currentFile ->
+                        onProgress(Progress(Stage.EXTRACTING, (fraction * 100).toInt().coerceIn(0, 100), detail = currentFile))
+                    }
+                    archiveFile.delete()
+                    AsrCatalog.byId(target.engine)?.let { verifyCatalogFiles(it, stagingDir) }
+                    TtsCatalog.byId(target.engine)?.let { m ->
+                        if (!m.isInstalled(stagingDir)) throw IOException("Model files incomplete or corrupt (${m.name}); re-download required")
+                    }
 
-                dir.deleteRecursively()
-                if (!stagingDir.renameTo(dir)) throw IOException("Failed to install extracted model into $dir")
+                    dir.deleteRecursively()
+                    if (!stagingDir.renameTo(dir)) throw IOException("Failed to install extracted model into $dir")
+                } catch (ex: Throwable) {
+                    stagingDir.deleteRecursively()
+                    if (ex !is CancellationException) archiveFile.delete()
+                    throw ex
+                }
             } else {
                 val n = target.files.size
                 target.files.forEachIndexed { i, f ->
@@ -97,6 +106,8 @@ class ModelDownloader(private val context: Context? = null) {
                 context?.let { ModelConfig.deleteOcrModel(it, ModelConfig.OCR_MODEL_TINY) }
             }
             Result.success(Unit)
+        } catch (ex: CancellationException) {
+            throw ex
         } catch (ex: Exception) {
             Log.e(TAG, "Download failed: ${ex.message}", ex)
             Result.failure(ex)
@@ -247,8 +258,9 @@ class ModelDownloader(private val context: Context? = null) {
      * for however long that one file takes to decompress — decompression is CPU-bound and can
      * take a long time on-device.
      */
-    private fun extractTarBz2(archiveFile: File, targetDir: File, onProgress: (Float, String) -> Unit) {
+    private suspend fun extractTarBz2(archiveFile: File, targetDir: File, onProgress: (Float, String) -> Unit) {
         val archiveSize = archiveFile.length().coerceAtLeast(1L)
+        val canonicalTarget = targetDir.canonicalPath
         val counting = CountingInputStream(BufferedInputStream(archiveFile.inputStream(), COPY_BUFFER_SIZE))
         var lastReportedBytes = 0L
         val reportEveryBytes = 128 * 1024L // throttle UI updates to ~every 128KB consumed
@@ -261,12 +273,17 @@ class ModelDownloader(private val context: Context? = null) {
                 TarArchiveInputStream(bzIn).use { tarIn ->
                     var entry = tarIn.nextTarEntry
                     while (entry != null) {
+                        coroutineContext.ensureActive()
                         // Strip the archive's top-level wrapper folder if present;
                         // fall back to the raw name for flat (non-wrapped) archives.
                         val slash = entry.name.indexOf('/')
                         val relPath = if (slash >= 0) entry.name.substring(slash + 1) else entry.name
                         if (relPath.isNotEmpty()) {
                             val outFile = File(targetDir, relPath)
+                            val canonicalDest = outFile.canonicalPath
+                            if (!canonicalDest.startsWith(canonicalTarget + File.separator) && canonicalDest != canonicalTarget) {
+                                throw SecurityException("Illegal tar entry path (Tar Slip): $relPath")
+                            }
                             if (entry.isDirectory) {
                                 outFile.mkdirs()
                             } else {
@@ -275,6 +292,7 @@ class ModelDownloader(private val context: Context? = null) {
                                 FileOutputStream(outFile).use { out ->
                                     val buf = ByteArray(COPY_BUFFER_SIZE)
                                     while (true) {
+                                        coroutineContext.ensureActive()
                                         val n = tarIn.read(buf)
                                         if (n < 0) break
                                         out.write(buf, 0, n)

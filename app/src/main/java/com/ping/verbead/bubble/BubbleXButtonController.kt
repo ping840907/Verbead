@@ -48,15 +48,19 @@ class BubbleXButtonController(
     }
 
     private fun applyIcon(view: View, animate: Boolean) {
-        if (shownUndoMode == undoMode) return
-        shownUndoMode = undoMode
         val icon = view.findViewById<android.widget.ImageView>(R.id.iv_bubble_x_icon) ?: return
         val res = if (undoMode) R.drawable.ic_undo_back else R.drawable.ic_close
         icon.contentDescription = context.getString(if (undoMode) R.string.common_undo else R.string.common_close)
         if (!animate) {
+            icon.animate().cancel()
+            icon.alpha = 1f
+            icon.rotation = 0f
             icon.setImageResource(res)
+            shownUndoMode = undoMode
             return
         }
+        if (shownUndoMode == undoMode) return
+        shownUndoMode = undoMode
         icon.animate().cancel()
         icon.animate().alpha(0f).rotation(if (undoMode) -40f else 40f).setDuration(80).withEndAction {
             icon.setImageResource(res)
@@ -194,6 +198,7 @@ class BubbleXButtonController(
         isShowing = false
         val view = xButtonView ?: return
         view.animate().cancel()
+        view.findViewById<android.widget.ImageView>(R.id.iv_bubble_x_icon)?.animate()?.cancel()
         val density = context.resources.displayMetrics.density
 
         view.animate()
@@ -219,6 +224,7 @@ class BubbleXButtonController(
         isShowing = false
         val view = xButtonView ?: return
         view.animate().cancel()
+        view.findViewById<android.widget.ImageView>(R.id.iv_bubble_x_icon)?.animate()?.cancel()
         if (windowManager.isViewAdded(view)) {
             try {
                 windowManager.removeView(view)

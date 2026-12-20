@@ -50,7 +50,7 @@ class StreamingAsFinalEngine(context: android.content.Context, val model: AsrMod
             engine.getResult(stream)
         } catch (ex: Exception) {
             android.util.Log.e("StreamingAsFinal", "transcribe error: ${ex.message}", ex)
-            ""
+            throw ex
         } finally {
             runCatching { stream.release() }
         }

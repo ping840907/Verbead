@@ -68,9 +68,12 @@ class VoiceInputController(
     private val preloadPolicy = VoicePreloadPolicy(context)
     private var preloadJob: Job? = null
     private var lastShownCheck = 0L
-    /** A load the user started by tapping the bubble is running. */
+    /** Number of loads the user started by tapping the bubble that are currently running. */
     @Volatile
-    private var userLoading = false
+    private var activeUserLoads = 0
+    /** True while handing off from recording stop into final transcription (under [inferenceLock]). */
+    @Volatile
+    private var isBusyWithEngines = false
     /** The engines of the two slots; rebuilt when the user picks other models (see [syncEngines]). */
     private var liveEngine: StreamingAsrEngine? = null
     private var finalEngine: FinalEngine? = null
@@ -101,7 +104,6 @@ class VoiceInputController(
         isRecording = false
         recordingJob?.cancel()
         recorder.stopEarly()
-        activeStream?.let { runCatching { it.release() } }
         activeStream = null
     }
 
@@ -129,7 +131,7 @@ class VoiceInputController(
             if (t - lastShownCheck < SHOWN_CHECK_INTERVAL_MS) return
             lastShownCheck = t
         }
-        if (isRecording || userLoading || preloadJob?.isActive == true) return
+        if (isRecording || activeUserLoads > 0 || preloadJob?.isActive == true) return
 
         val liveModel = ModelConfig.readyAsrModel(context, AsrMode.LIVE)
         val finalModel = ModelConfig.readyAsrModel(context, AsrMode.FINAL)?.takeIf { it.id != liveModel?.id }
@@ -187,7 +189,7 @@ class VoiceInputController(
     }
 
     private fun releaseIdleEngines() {
-        if (isRecording || userLoading) return
+        if (isRecording || isBusyWithEngines || activeUserLoads > 0) return
         if (!inferenceLock.tryLock()) return // a transcription is running: leave the engines alone
         try {
             runCatching { liveEngine?.release() }
@@ -199,15 +201,32 @@ class VoiceInputController(
 
     /** Service 結束時釋放所有資源 */
     fun release() {
+        isAborted = true
+        isRecording = false
+        isBusyWithEngines = false
         runCatching { recordingJob?.cancel() }
         runCatching { recorder.stopEarly() }
-        runCatching { activeStream?.release() }
         activeStream = null
-        runCatching { finalEngine?.release() }
-        runCatching { liveEngine?.release() }
+        val oldFinal = finalEngine
+        val oldLive = liveEngine
         finalEngine = null
         finalModel = null
         liveEngine = null
+        if (inferenceLock.tryLock()) {
+            try {
+                runCatching { oldFinal?.release() }
+                runCatching { oldLive?.release() }
+            } finally {
+                inferenceLock.unlock()
+            }
+        } else {
+            scope.launch(Dispatchers.Default) {
+                inferenceLock.withLock {
+                    runCatching { oldFinal?.release() }
+                    runCatching { oldLive?.release() }
+                }
+            }
+        }
     }
 
     fun start() {
@@ -249,14 +268,30 @@ class VoiceInputController(
 
     /** Makes the engines match the models the user picked: engines of models no longer selected are released. */
     private fun syncEngines(liveModel: AsrModel?, finalModel: AsrModel?) {
-        if (liveEngine?.model?.id != liveModel?.id) {
-            runCatching { liveEngine?.release() }
-            liveEngine = liveModel?.let { StreamingAsrEngine(context, it) }
-        }
-        if (this.finalModel?.id != finalModel?.id) {
-            runCatching { finalEngine?.release() }
-            finalEngine = finalModel?.let { FinalEngines.create(context, it) }
-            this.finalModel = finalModel
+        val oldLive = if (liveEngine?.model?.id != liveModel?.id) {
+            liveEngine.also { liveEngine = liveModel?.let { m -> StreamingAsrEngine(context, m) } }
+        } else null
+        val oldFinal = if (this.finalModel?.id != finalModel?.id) {
+            finalEngine.also {
+                finalEngine = finalModel?.let { m -> FinalEngines.create(context, m) }
+                this.finalModel = finalModel
+            }
+        } else null
+        if (oldLive == null && oldFinal == null) return
+        if (inferenceLock.tryLock()) {
+            try {
+                runCatching { oldLive?.release() }
+                runCatching { oldFinal?.release() }
+            } finally {
+                inferenceLock.unlock()
+            }
+        } else {
+            scope.launch(Dispatchers.Default) {
+                inferenceLock.withLock {
+                    runCatching { oldLive?.release() }
+                    runCatching { oldFinal?.release() }
+                }
+            }
         }
     }
 
@@ -268,10 +303,11 @@ class VoiceInputController(
 
     private fun preloadAndStart(dual: Boolean) {
         host.setState(State.LOADING)
+        host.showXButton()
         host.showStatus(context.getString(if (dual) R.string.preview_loading_dual_models else R.string.preview_loading_models))
 
         val generation = ++loadGeneration
-        userLoading = true
+        activeUserLoads++
         scope.launch {
             val success = try {
                 // A background preload may still be loading these same engines: wait for it instead of loading twice.
@@ -282,7 +318,7 @@ class VoiceInputController(
                     liveOk && finalOk
                 }
             } finally {
-                userLoading = false
+                activeUserLoads = (activeUserLoads - 1).coerceAtLeast(0)
             }
             // The user may have pressed X (or started over) while the models were loading.
             if (generation != loadGeneration) return@launch
@@ -312,12 +348,17 @@ class VoiceInputController(
         val xAsr = liveEngine ?: return
         val finalEngine = finalEngine ?: return
         val stream = xAsr.createStream() ?: run {
+            host.hidePreview()
+            host.setState(State.IDLE)
+            host.hideXButton()
             ToastUtil.show(context, R.string.preview_cannot_create_stream)
             return
         }
         activeStream = stream
         isRecording = true
+        isBusyWithEngines = true
         isAborted = false
+        recorder.resetStopFlag()
         host.setState(State.RECORDING)
         host.showXButton()
         host.showStatus(context.getString(R.string.preview_listening))
@@ -328,106 +369,113 @@ class VoiceInputController(
         val livePreview = LivePreview(liveEngine?.model)
 
         recordingJob = scope.launch {
-            val stopReason = withContext(Dispatchers.IO) {
-                recorder.recordStreaming(
-                    silenceSeconds = ModelConfig.vadSilenceSeconds(context),
-                    onChunk = { chunk ->
-                        if (isAborted) return@recordStreaming
-                        audioBuffer.add(chunk.copyOf())
-                        xAsr.acceptWaveform(stream, chunk)
-                        while (xAsr.isReady(stream)) {
-                            xAsr.decode(stream)
-                        }
-                        val partial = xAsr.getResult(stream)
-                        val combined = accumulatedXAsr + partial
-                        if (combined.isNotBlank() && combined != lastStreamingText) {
-                            lastStreamingText = combined
-                            val shown = livePreview.text(partial)
-                            mainHandler.post {
-                                if (isRecording && !isAborted) {
-                                    host.showLive(shown)
-                                }
-                            }
-                        }
-                        if (xAsr.isEndpoint(stream)) {
-                            if (partial.isNotBlank()) {
-                                accumulatedXAsr += partial
-                                livePreview.commit(partial)
-                            }
-                            xAsr.reset(stream)
-                        }
-                    },
-                    onRmsUpdate = { rms -> host.onRms(rms) }
-                )
-            }
-
-            isRecording = false
-            host.hidePulse()
-            activeStream = null
-            runCatching { xAsr.inputFinished(stream) }
-            runCatching {
-                while (xAsr.isReady(stream)) {
-                    xAsr.decode(stream)
-                }
-            }
-            val finalPartial = xAsr.getResult(stream).trim()
-            val totalXAsrText = (accumulatedXAsr + finalPartial).trim()
-            lastStreamingText = totalXAsrText
-            runCatching { stream.release() }
-
-            if (isAborted) return@launch
-
-            if (stopReason == AudioRecorder.StopReason.INITIAL_TIMEOUT) {
-                host.hidePreview() // no stale \"listening\" / \"loading\" pill after a failed or empty run
-                host.setState(State.IDLE)
-                host.hideXButton()
-                ToastUtil.show(context, R.string.preview_no_speech_detected)
-                return@launch
-            }
-
-            // 錄音結束，預覽氣泡淡出，維持目標框純淨
-            mainHandler.post {
-                host.hidePreview()
-                host.setState(State.TRANSCRIBING)
-            }
-
-            // 合併完整的音訊 buffer
-            val totalSamples = audioBuffer.sumOf { it.size }
-            if (totalSamples == 0) {
-                host.hidePreview() // no stale \"listening\" / \"loading\" pill after a failed or empty run
-                host.setState(State.IDLE)
-                host.hideXButton()
-                ToastUtil.show(context, R.string.preview_no_speech_detected)
-                return@launch
-            }
-            val combinedAudio = FloatArray(totalSamples)
-            var offset = 0
-            for (chunk in audioBuffer) {
-                System.arraycopy(chunk, 0, combinedAudio, offset, chunk.size)
-                offset += chunk.size
-            }
-
-            // §2.4 Qwen3 轉譯與降級防護 (Fallback)
             try {
-                val raw = withContext(Dispatchers.Default) {
-                    if (isAborted) return@withContext ""
-                    inferenceLock.withLock { finalEngine.transcribe(combinedAudio) }
+                val (stopReason, totalXAsrText) = withContext(Dispatchers.IO) {
+                    try {
+                        val reason = recorder.recordStreaming(
+                            silenceSeconds = ModelConfig.vadSilenceSeconds(context),
+                            onChunk = { chunk ->
+                                if (isAborted) return@recordStreaming
+                                audioBuffer.add(chunk.copyOf())
+                                xAsr.acceptWaveform(stream, chunk)
+                                while (xAsr.isReady(stream)) {
+                                    xAsr.decode(stream)
+                                }
+                                val partial = xAsr.getResult(stream)
+                                val combined = joinSegments(accumulatedXAsr, partial)
+                                if (combined.isNotBlank() && combined != lastStreamingText) {
+                                    lastStreamingText = combined
+                                    val shown = livePreview.text(partial)
+                                    mainHandler.post {
+                                        if (isRecording && !isAborted) {
+                                            host.showLive(shown)
+                                        }
+                                    }
+                                }
+                                if (xAsr.isEndpoint(stream)) {
+                                    if (partial.isNotBlank()) {
+                                        accumulatedXAsr = joinSegments(accumulatedXAsr, partial)
+                                        livePreview.commit(partial)
+                                    }
+                                    xAsr.reset(stream)
+                                }
+                            },
+                            onRmsUpdate = { rms -> host.onRms(rms) }
+                        )
+                        isRecording = false
+                        activeStream = null
+                        if (isAborted) return@withContext reason to ""
+                        runCatching { xAsr.inputFinished(stream) }
+                        runCatching {
+                            while (xAsr.isReady(stream)) {
+                                xAsr.decode(stream)
+                            }
+                        }
+                        val finalPartial = xAsr.getResult(stream).trim()
+                        reason to joinSegments(accumulatedXAsr, finalPartial).trim()
+                    } finally {
+                        activeStream = null
+                        isRecording = false
+                        runCatching { stream.release() }
+                    }
                 }
+
+                host.hidePulse()
                 if (isAborted) return@launch
-                host.onTranscribed(finalizeText(raw, finalModel))
-            } catch (ex: Throwable) {
-                if (ex is kotlinx.coroutines.CancellationException || isAborted) return@launch
-                Log.e(TAG, "Qwen3 batch inference failed: ${ex.message}", ex)
-                val fallbackText = finalizeText(lastStreamingText, liveEngine?.model)
-                if (fallbackText.isNotEmpty()) {
-                    host.onTranscribed(fallbackText)
-                    ToastUtil.show(context, R.string.toast_offline_model_error_applied_streaming)
-                } else {
-                    host.hidePreview() // no stale \"listening\" / \"loading\" pill after a failed or empty run
+                lastStreamingText = totalXAsrText
+
+                if (stopReason == AudioRecorder.StopReason.INITIAL_TIMEOUT) {
+                    host.hidePreview()
                     host.setState(State.IDLE)
                     host.hideXButton()
-                    ToastUtil.show(context, R.string.toast_transcribe_failed_retry)
+                    ToastUtil.show(context, R.string.preview_no_speech_detected)
+                    return@launch
                 }
+
+                val totalSamples = audioBuffer.sumOf { it.size }
+                if (totalSamples == 0) {
+                    host.hidePreview()
+                    host.setState(State.IDLE)
+                    host.hideXButton()
+                    ToastUtil.show(context, R.string.preview_no_speech_detected)
+                    return@launch
+                }
+
+                host.hidePreview()
+                host.setState(State.TRANSCRIBING)
+
+                val combinedAudio = FloatArray(totalSamples)
+                var offset = 0
+                for (chunk in audioBuffer) {
+                    System.arraycopy(chunk, 0, combinedAudio, offset, chunk.size)
+                    offset += chunk.size
+                }
+
+                // §2.4 Qwen3 轉譯與降級防護 (Fallback)
+                try {
+                    val raw = withContext(Dispatchers.Default) {
+                        if (isAborted) return@withContext ""
+                        inferenceLock.withLock { finalEngine.transcribe(combinedAudio) }
+                    }
+                    if (isAborted) return@launch
+                    host.onTranscribed(finalizeText(raw, finalModel))
+                } catch (ex: Throwable) {
+                    if (ex is kotlinx.coroutines.CancellationException || isAborted) return@launch
+                    Log.e(TAG, "Qwen3 batch inference failed: ${ex.message}", ex)
+                    val fallbackText = finalizeText(lastStreamingText, liveEngine?.model)
+                    if (fallbackText.isNotEmpty()) {
+                        host.onTranscribed(fallbackText)
+                        ToastUtil.show(context, R.string.toast_offline_model_error_applied_streaming)
+                    } else {
+                        host.hidePreview()
+                        host.setState(State.IDLE)
+                        host.hideXButton()
+                        ToastUtil.show(context, R.string.toast_transcribe_failed_retry)
+                    }
+                }
+            } finally {
+                isRecording = false
+                isBusyWithEngines = false
             }
         }
     }
@@ -435,44 +483,51 @@ class VoiceInputController(
     private fun startOfflineRecording() {
         val finalEngine = finalEngine ?: return
         isRecording = true
+        isBusyWithEngines = true
         isAborted = false
+        recorder.resetStopFlag()
         host.setState(State.RECORDING)
         host.showXButton()
         host.showStatus(context.getString(R.string.preview_listening))
 
         recordingJob = scope.launch {
-            val recording = withContext(Dispatchers.IO) {
-                recorder.recordUntilSilence(
-                    silenceSeconds = ModelConfig.vadSilenceSeconds(context),
-                    onRmsUpdate = { rms -> host.onRms(rms) }
-                )
-            }
-            isRecording = false
-            host.hidePulse()
-            if (isAborted) return@launch
+            try {
+                val recording = withContext(Dispatchers.IO) {
+                    recorder.recordUntilSilence(
+                        silenceSeconds = ModelConfig.vadSilenceSeconds(context),
+                        onRmsUpdate = { rms -> host.onRms(rms) }
+                    )
+                }
+                isRecording = false
+                host.hidePulse()
+                if (isAborted) return@launch
 
-            if (recording.samples.isNotEmpty()) {
-                host.setState(State.TRANSCRIBING)
-                host.hidePreview()
-                try {
-                    val raw = withContext(Dispatchers.Default) {
-                        if (isAborted) return@withContext ""
-                        inferenceLock.withLock { finalEngine.transcribe(recording.samples) }
+                if (recording.samples.isNotEmpty()) {
+                    host.setState(State.TRANSCRIBING)
+                    host.hidePreview()
+                    try {
+                        val raw = withContext(Dispatchers.Default) {
+                            if (isAborted) return@withContext ""
+                            inferenceLock.withLock { finalEngine.transcribe(recording.samples) }
+                        }
+                        if (isAborted) return@launch
+                        host.onTranscribed(finalizeText(raw, finalModel))
+                    } catch (ex: Throwable) {
+                        if (ex is kotlinx.coroutines.CancellationException || isAborted) return@launch
+                        host.hidePreview()
+                        host.setState(State.IDLE)
+                        host.hideXButton()
+                        ToastUtil.show(context, R.string.toast_transcribe_failed_retry)
                     }
-                    if (isAborted) return@launch
-                    host.onTranscribed(finalizeText(raw, finalModel))
-                } catch (ex: Throwable) {
-                    if (ex is kotlinx.coroutines.CancellationException || isAborted) return@launch
-                    host.hidePreview() // no stale \"listening\" / \"loading\" pill after a failed or empty run
+                } else {
+                    host.hidePreview()
                     host.setState(State.IDLE)
                     host.hideXButton()
-                    ToastUtil.show(context, R.string.toast_transcribe_failed_retry)
+                    ToastUtil.show(context, R.string.preview_no_speech_detected)
                 }
-            } else {
-                host.hidePreview() // no stale \"listening\" / \"loading\" pill after a failed or empty run
-                host.setState(State.IDLE)
-                host.hideXButton()
-                ToastUtil.show(context, R.string.preview_no_speech_detected)
+            } finally {
+                isRecording = false
+                isBusyWithEngines = false
             }
         }
     }
@@ -480,12 +535,17 @@ class VoiceInputController(
     private fun startStreamingRecording() {
         val engine = liveEngine ?: return
         val stream = engine.createStream() ?: run {
+            host.hidePreview()
+            host.setState(State.IDLE)
+            host.hideXButton()
             ToastUtil.show(context, R.string.preview_cannot_create_stream)
             return
         }
         activeStream = stream
         isRecording = true
+        isBusyWithEngines = true
         isAborted = false
+        recorder.resetStopFlag()
         host.setState(State.RECORDING)
         host.showXButton()
         host.showStatus(context.getString(R.string.preview_listening))
@@ -495,64 +555,73 @@ class VoiceInputController(
         val livePreview = LivePreview(engine.model)
 
         recordingJob = scope.launch {
-            val stopReason = withContext(Dispatchers.IO) {
-                recorder.recordStreaming(
-                    silenceSeconds = ModelConfig.vadSilenceSeconds(context),
-                    onChunk = { chunk ->
-                        if (isAborted) return@recordStreaming
-                        engine.acceptWaveform(stream, chunk)
-                        while (engine.isReady(stream)) {
-                            engine.decode(stream)
-                        }
-                        val partial = engine.getResult(stream)
-                        val combined = accumulated + partial
-                        if (combined.isNotBlank() && combined != lastShown) {
-                            lastShown = combined
-                            val shown = livePreview.text(partial)
-                            mainHandler.post {
-                                if (isRecording && !isAborted) {
-                                    host.showLive(shown)
+            try {
+                val (stopReason, fullText) = withContext(Dispatchers.IO) {
+                    try {
+                        val reason = recorder.recordStreaming(
+                            silenceSeconds = ModelConfig.vadSilenceSeconds(context),
+                            onChunk = { chunk ->
+                                if (isAborted) return@recordStreaming
+                                engine.acceptWaveform(stream, chunk)
+                                while (engine.isReady(stream)) {
+                                    engine.decode(stream)
                                 }
+                                val partial = engine.getResult(stream)
+                                val combined = joinSegments(accumulated, partial)
+                                if (combined.isNotBlank() && combined != lastShown) {
+                                    lastShown = combined
+                                    val shown = livePreview.text(partial)
+                                    mainHandler.post {
+                                        if (isRecording && !isAborted) {
+                                            host.showLive(shown)
+                                        }
+                                    }
+                                }
+                                if (engine.isEndpoint(stream)) {
+                                    if (partial.isNotBlank()) {
+                                        accumulated = joinSegments(accumulated, partial)
+                                        livePreview.commit(partial)
+                                    }
+                                    engine.reset(stream)
+                                }
+                            },
+                            onRmsUpdate = { rms -> host.onRms(rms) }
+                        )
+                        isRecording = false
+                        activeStream = null
+                        if (isAborted) return@withContext reason to ""
+                        runCatching { engine.inputFinished(stream) }
+                        runCatching {
+                            while (engine.isReady(stream)) {
+                                engine.decode(stream)
                             }
                         }
-                        if (engine.isEndpoint(stream)) {
-                            if (partial.isNotBlank()) {
-                                accumulated += partial
-                                livePreview.commit(partial)
-                            }
-                            engine.reset(stream)
-                        }
-                    },
-                    onRmsUpdate = { rms -> host.onRms(rms) }
-                )
-            }
-
-            isRecording = false
-            host.hidePulse()
-            activeStream = null
-
-            runCatching { engine.inputFinished(stream) }
-            runCatching {
-                while (engine.isReady(stream)) {
-                    engine.decode(stream)
+                        val finalSegment = engine.getResult(stream).trim()
+                        reason to joinSegments(accumulated, finalSegment).trim()
+                    } finally {
+                        activeStream = null
+                        isRecording = false
+                        runCatching { stream.release() }
+                    }
                 }
+
+                host.hidePulse()
+                if (isAborted) return@launch
+
+                if (stopReason == AudioRecorder.StopReason.INITIAL_TIMEOUT) {
+                    host.hidePreview()
+                    host.setState(State.IDLE)
+                    host.hideXButton()
+                    ToastUtil.show(context, R.string.preview_no_speech_detected)
+                    return@launch
+                }
+
+                // 整句完成：用模型的原文（未經即時轉換）整段重新做一次簡繁轉換與後處理
+                host.onTranscribed(finalizeText(fullText, engine.model))
+            } finally {
+                isRecording = false
+                isBusyWithEngines = false
             }
-            val finalSegment = engine.getResult(stream).trim()
-            runCatching { stream.release() }
-
-            if (isAborted) return@launch
-
-            if (stopReason == AudioRecorder.StopReason.INITIAL_TIMEOUT) {
-                host.hidePreview() // no stale \"listening\" / \"loading\" pill after a failed or empty run
-                host.setState(State.IDLE)
-                host.hideXButton()
-                ToastUtil.show(context, R.string.preview_no_speech_detected)
-                return@launch
-            }
-
-            // 整句完成：用模型的原文（未經即時轉換）整段重新做一次簡繁轉換與後處理
-            val fullText = (accumulated + finalSegment).trim()
-            host.onTranscribed(finalizeText(fullText, engine.model))
         }
     }
 
@@ -580,7 +649,7 @@ class VoiceInputController(
      */
     private inner class LivePreview(private val model: AsrModel?) {
         private val mode = scriptModeFor(model)
-        private val committed = StringBuilder()
+        private var committed = ""
 
         private fun convert(raw: String): String {
             val tidied = model?.normalizeText(raw) ?: raw
@@ -590,11 +659,11 @@ class VoiceInputController(
 
         /** An endpoint closed this segment: keep its converted form. */
         fun commit(segment: String) {
-            committed.append(convert(segment))
+            committed = joinSegments(committed, convert(segment))
         }
 
         /** The preview text: finished segments plus the segment still being spoken, both converted. */
-        fun text(partial: String): String = committed.toString() + convert(partial)
+        fun text(partial: String): String = joinSegments(committed, convert(partial))
     }
 
     private fun buildHotwords(): String =
@@ -635,5 +704,23 @@ class VoiceInputController(
     companion object {
         private const val SHOWN_CHECK_INTERVAL_MS = 60_000L
         private const val TAG = "VoiceInput"
+
+        /**
+         * Joins two streaming ASR segments with a single space only when the boundary is between
+         * ASCII/Latin words, digits, or half-width punctuation and a following word/digit.
+         * Keeps CJK boundaries tight.
+         */
+        fun joinSegments(a: String, b: String): String {
+            val left = a.trimEnd()
+            val right = b.trimStart()
+            if (left.isEmpty()) return right
+            if (right.isEmpty()) return left
+            val last = left.last()
+            val first = right.first()
+            val isAsciiWord = { c: Char -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' }
+            val isAsciiTrailingPunct = last == ',' || last == '.' || last == '!' || last == '?' || last == ';' || last == ':'
+            val needsSpace = (isAsciiWord(last) && isAsciiWord(first)) || (isAsciiTrailingPunct && isAsciiWord(first))
+            return if (needsSpace) "$left $right" else "$left$right"
+        }
     }
 }

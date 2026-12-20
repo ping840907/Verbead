@@ -250,7 +250,13 @@ class OcrSettingsActivity : AppCompatActivity() {
         isReady: () -> Boolean
     ) {
         val active = ModelDownloadState.active.value
-        if (active != null && active.engine == engine) {
+        val matchesRunning = active != null && (
+            active.engine == engine ||
+                (engine != ModelConfig.OCR_MODEL_KOREAN &&
+                    active.engine != ModelConfig.OCR_MODEL_KOREAN &&
+                    isOcrEngine(active.engine))
+            )
+        if (matchesRunning) {
             ModelDownloadService.cancel(this)
             hideDownloadProgress()
             updateAllStatus()
@@ -263,6 +269,7 @@ class OcrSettingsActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             val bytes = withContext(Dispatchers.IO) { downloader.estimateTotalBytes(target) }
+            if (isFinishing || isDestroyed) return@launch
             button.isEnabled = true
             button.text = getString(if (isReady()) R.string.common_redownload else R.string.common_download_model)
 
@@ -286,6 +293,7 @@ class OcrSettingsActivity : AppCompatActivity() {
     }
 
     private fun beginDownload(engine: String) {
+        if (ModelDownloadState.active.value != null) return
         ModelDownloadService.start(this, engine)
         val (button, progress, text) = if (engine == ModelConfig.OCR_MODEL_KOREAN) {
             Triple(btnDownloadKorean, progressKorean, tvKoreanProgress)

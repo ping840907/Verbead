@@ -305,6 +305,10 @@ class FloatingBubbleService : Service(), LifecycleOwner {
     private val isOcrEnlarged: Boolean
         get() = ::ocrOverlayController.isInitialized && ocrOverlayController.isEnlarged
 
+    private var pendingOverlayDeliveryCancel: (() -> Unit)? = null
+    private val isPendingOverlayTextDelivery: Boolean
+        get() = pendingOverlayDeliveryCancel != null
+
         // Quick Phrases Drawer
     private lateinit var phrasesDrawerController: PhrasesDrawerController
     private val isPhrasesDrawerActive: Boolean
@@ -365,9 +369,12 @@ class FloatingBubbleService : Service(), LifecycleOwner {
     private var autoHidePreviewJob: Job? = null
     private var xButtonAutoHideJob: Job? = null
     private var snapAnimator: ValueAnimator? = null
+    private var edgeStackAnimator: ValueAnimator? = null
     private var dynamicKeyboardTop: Int = 0
     private var isDockedOnRight = true
-    private var isBubbleMoving = false
+
+    private fun isAnyBubbleAnimatingOrMoving(): Boolean =
+        bubbleItems.any { it.isBubbleMoving || it.snapAnimator?.isRunning == true } || snapAnimator?.isRunning == true
 
     // 邊緣收納隱藏狀態 (~30% 可視，~70% 位於畫面外)
     private val tuckRatio = 0.70f
@@ -493,6 +500,9 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             listener = object : ScannerOverlayController.Listener {
                 override fun onBarcodeDetected(code: String) {
                     handleBarcodeDetected(code)
+                }
+                override fun onSnapshotBarcodeConfirmed(code: String) {
+                    handleSnapshotBarcodeConfirmed(code)
                 }
                 override fun onScannerClosed(hideX: Boolean) {
                     checkAndHideBubbleIfKeyboardClosed(animate = true)
@@ -787,7 +797,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 }
 
                 if (::bubbleView.isInitialized && bubbleView.isAttachedToWindow) {
-                    if (isBubbleMoving || snapAnimator?.isRunning == true) {
+                    if (isAnyBubbleAnimatingOrMoving()) {
                         return@collect
                     }
                     if (ModelConfig.isMultiBubbleEnabled(this@FloatingBubbleService)) {
@@ -828,6 +838,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         // §6.2 被動自動隱藏規則 (PASTED 狀態下打字、游標移動、失焦自動隱藏 X 鍵)
         fun handlePastedDismiss() {
             if (state == State.PASTED) {
+                VoiceAccessibilityService.instance?.clearLastSnapshot()
                 hideXButton()
                 setState(State.IDLE)
                 checkAndHideBubbleIfKeyboardClosed(animate = true)
@@ -927,13 +938,13 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
     fun setBubbleVisible(visible: Boolean, animate: Boolean = true) {
         if (!::bubbleView.isInitialized) return
-        if (!visible && (state == State.RECORDING || state == State.TRANSCRIBING || state == State.PASTED || isScannerModeActive || isScannerSnapshotActive || isOcrModeActive || isOcrSnapshotActive || isPhrasesDrawerActive || isTtsPlayerActive || isCapsuleMenuShowing)) {
+        if (!visible && (state == State.LOADING || state == State.RECORDING || state == State.TRANSCRIBING || state == State.PASTED || isScannerModeActive || isScannerSnapshotActive || isOcrModeActive || isOcrSnapshotActive || isPendingOverlayTextDelivery || isPhrasesDrawerActive || isTtsPlayerActive || isCapsuleMenuShowing)) {
             return
         }
         var cameIntoView = false
         for (item in bubbleItems) {
             val v = item.view
-            if (!v.isAttachedToWindow) continue
+            if (!windowManager.isViewAdded(v)) continue
             val isCurrentlyShowing = v.visibility == View.VISIBLE && v.alpha > 0.99f
             if (visible && isCurrentlyShowing) continue
             val isCurrentlyHidden = v.visibility == View.GONE || (v.visibility == View.VISIBLE && v.alpha < 0.01f)
@@ -943,27 +954,33 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             if (visible) {
                 cameIntoView = true
                 v.visibility = View.VISIBLE
+                trackingWindowManager.syncGlow(v)
                 if (animate) {
                     v.animate().alpha(1f).setDuration(180).withEndAction {
+                        trackingWindowManager.syncGlow(v)
                         updateSystemGestureExclusion()
                     }.start()
                 } else {
                     v.alpha = 1f
+                    trackingWindowManager.syncGlow(v)
                     v.post { updateSystemGestureExclusion() }
                 }
             } else {
                 if (item.id == 0) hideXButtonImmediately()
                 if (animate) {
                     v.animate().alpha(0f).setDuration(180).withEndAction {
-                        if (state != State.RECORDING && state != State.TRANSCRIBING && !isScannerModeActive && !isScannerSnapshotActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive) {
+                        if (state != State.LOADING && state != State.RECORDING && state != State.TRANSCRIBING && state != State.PASTED && !isScannerModeActive && !isScannerSnapshotActive && !isOcrModeActive && !isOcrSnapshotActive && !isPendingOverlayTextDelivery && !isPhrasesDrawerActive && !isTtsPlayerActive && !isCapsuleMenuShowing) {
                             v.visibility = View.GONE
+                            trackingWindowManager.syncGlow(v)
                         } else {
                             v.alpha = 1f
+                            trackingWindowManager.syncGlow(v)
                         }
                     }.start()
                 } else {
                     v.visibility = View.GONE
                     v.alpha = 0f
+                    trackingWindowManager.syncGlow(v)
                 }
             }
         }
@@ -996,7 +1013,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             return
         }
         val isKeyboardOpen = VoiceAccessibilityService.instance?.checkKeyboardState()?.isVisible == true
-        if (!isKeyboardOpen && !isScannerModeActive && !isScannerSnapshotActive && !isOcrModeActive && !isOcrSnapshotActive && !isPhrasesDrawerActive && !isTtsPlayerActive && state != State.PASTED && state != State.RECORDING && state != State.TRANSCRIBING && !isCapsuleMenuShowing) {
+        if (!isKeyboardOpen && !isScannerModeActive && !isScannerSnapshotActive && !isOcrModeActive && !isOcrSnapshotActive && !isPendingOverlayTextDelivery && !isPhrasesDrawerActive && !isTtsPlayerActive && state != State.PASTED && state != State.LOADING && state != State.RECORDING && state != State.TRANSCRIBING && !isCapsuleMenuShowing) {
             setBubbleVisible(false, animate = animate)
         }
     }
@@ -1046,6 +1063,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 220L
             interpolator = OvershootInterpolator(1.15f)
+            var cancelled = false
             addUpdateListener { anim ->
                 if (item.view.isAttachedToWindow) {
                     val f = anim.animatedFraction
@@ -1070,7 +1088,11 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 }
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    cancelled = true
+                }
                 override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (cancelled) return
                     if (item.view.isAttachedToWindow) {
                         item.windowLayoutParams.x = targetX
                         item.windowLayoutParams.y = targetY
@@ -1108,7 +1130,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         var isDragging = false
         var isLongPressTriggered = false
         var lastCollisionHapticTime = 0L
-        val longPressHandler = Handler(Looper.getMainLooper())
+        val longPressHandler = mainHandler
         val longPressRunnable = Runnable {
             isLongPressTriggered = true
             HapticUtil.heavyClick(this@FloatingBubbleService)
@@ -1134,6 +1156,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                     }
                     v.parent?.requestDisallowInterceptTouchEvent(true)
                     updateSystemGestureExclusion()
+                    edgeStackAnimator?.cancel()
                     for (b in bubbleItems) {
                         b.snapAnimator?.cancel()
                     }
@@ -1356,6 +1379,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                         // or a bubble switched through the capsule stays smaller than one that was only tapped.
                         com.ping.verbead.ui.GlassMotion.springBack(item.btnBubble)
                         capsuleMenuController.finishDrag(event.rawX, event.rawY)
+                        currentlyDraggedBubble = null
                         isLongPressTriggered = false
                         item.isBubbleMoving = false
                         item.view.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -1503,9 +1527,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             while (it.hasNext()) {
                 val item = it.next()
                 if (item.id >= targetCount) {
-                    if (item.view.isAttachedToWindow) {
-                        removeOverlay("bubble_${item.id}", item.view)
-                    }
+                    removeOverlay("bubble_${item.id}", item.view)
                     it.remove()
                 } else if (item.id != 0) {
                     if (item.mode !in enabledModes) {
@@ -1582,15 +1604,20 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 windowManager.addView(v, lp)
             }
 
+            if (activeAnchorBubble != null && activeAnchorBubble !in bubbleItems) {
+                activeAnchorBubble = bubbleItems.firstOrNull()
+            }
+            if (ModelConfig.isShowOnlyOnKeyboard(this)) {
+                val isKbOpen = dynamicKeyboardTop in 1 until getScreenHeight()
+                setBubbleVisible(isKbOpen, animate = false)
+            }
             resolveAndApplyEdgeStacking()
         } else {
             val it = bubbleItems.iterator()
             while (it.hasNext()) {
                 val item = it.next()
                 if (item.id != 0) {
-                    if (item.view.isAttachedToWindow) {
-                        removeOverlay("bubble_${item.id}", item.view)
-                    }
+                    removeOverlay("bubble_${item.id}", item.view)
                     it.remove()
                 }
             }
@@ -1844,25 +1871,26 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                     isDockedOnRight = survivor.isDockedOnRight
                     setBubbleMode(0, survivor.mode)
 
+                    bubbleToDelete.view.animate().cancel()
+                    bubbleToDelete.btnBubble.animate().cancel()
                     bubbleToDelete.view.scaleX = 1f
                     bubbleToDelete.view.scaleY = 1f
                     bubbleToDelete.btnBubble.scaleX = 1f
                     bubbleToDelete.btnBubble.scaleY = 1f
                     bubbleToDelete.view.alpha = 1f
-                    if (bubbleToDelete.view.isAttachedToWindow) {
+                    if (windowManager.isViewAdded(bubbleToDelete.view)) {
                         windowManager.updateViewLayout(bubbleToDelete.view, bubbleToDelete.windowLayoutParams)
                     }
+                    trackingWindowManager.syncGlow(bubbleToDelete.view)
 
-                    if (survivor.view.isAttachedToWindow) {
-                        removeOverlay("bubble_${survivor.id}", survivor.view)
-                    }
+                    removeOverlay("bubble_${survivor.id}", survivor.view)
                     bubbleItems.remove(survivor)
-                    activeAnchorBubble = bubbleToDelete
+                    if (activeAnchorBubble == null || activeAnchorBubble === survivor || activeAnchorBubble === bubbleToDelete) {
+                        activeAnchorBubble = bubbleToDelete
+                    }
                 }
             } else {
-                if (bubbleToDelete.view.isAttachedToWindow) {
-                    removeOverlay("bubble_${bubbleToDelete.id}", bubbleToDelete.view)
-                }
+                removeOverlay("bubble_${bubbleToDelete.id}", bubbleToDelete.view)
                 bubbleItems.remove(bubbleToDelete)
                 if (activeAnchorBubble?.id == bubbleToDelete.id) {
                     activeAnchorBubble = bubbleItems.firstOrNull()
@@ -1935,8 +1963,9 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         }
 
         if (animate) {
+            edgeStackAnimator?.cancel()
             val startYMap = bubblesToMove.associate { it.id to it.windowLayoutParams.y }
-            ValueAnimator.ofFloat(0f, 1f).apply {
+            edgeStackAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 200
                 interpolator = DecelerateInterpolator()
                 addUpdateListener { va ->
@@ -2229,6 +2258,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                         other.snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                             duration = 320L
                             interpolator = OvershootInterpolator(1.1f)
+                            var cancelled = false
                             addUpdateListener { anim ->
                                 if (other.view.isAttachedToWindow) {
                                     val f = anim.animatedFraction
@@ -2253,8 +2283,12 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                                 }
                             }
                             addListener(object : android.animation.AnimatorListenerAdapter() {
+                                override fun onAnimationCancel(animation: android.animation.Animator) {
+                                    cancelled = true
+                                }
                                 override fun onAnimationEnd(animation: android.animation.Animator) {
                                     other.isBubbleMoving = false
+                                    if (cancelled) return
                                     if (other.view.isAttachedToWindow) {
                                         other.windowLayoutParams.x = endOtherX
                                         other.windowLayoutParams.y = endOtherY
@@ -2301,6 +2335,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         val anim = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = durationMs
             interpolator = android.view.animation.LinearInterpolator()
+            var cancelled = false
             addUpdateListener { a ->
                 if (item.view.isAttachedToWindow) {
                     val f = a.animatedFraction
@@ -2342,7 +2377,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                             item.windowLayoutParams.y = finalY
                             windowManager.updateViewLayout(item.view, item.windowLayoutParams)
                         }
-                        a.cancel()
+                        a.end()
                         return@addUpdateListener
                     }
 
@@ -2365,10 +2400,14 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                 }
             }
             addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    cancelled = true
+                }
                 override fun onAnimationEnd(animation: android.animation.Animator) {
                     item.isBubbleMoving = false
                     if (!item.view.isAttachedToWindow) return
                     item.view.setLayerType(View.LAYER_TYPE_NONE, null)
+                    if (cancelled) return
                     item.isDockedOnRight = targetOnRight
                     val finalX = targetX.toInt().coerceIn(minClampX, maxClampX)
                     val finalY = finalItemTargetY.toInt().coerceIn(curMinY.toInt(), curMaxY.toInt())
@@ -2388,10 +2427,10 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                         windowLayoutParams.x = finalX
                         windowLayoutParams.y = finalY
                         updatePulsePosition()
-                        updateSystemGestureExclusion()
-                        if (!item.isTucked && (isScannerModeActive || isOcrModeActive || isPhrasesDrawerActive || isTtsPlayerActive || state == State.PASTED || state == State.RECORDING || state == State.TRANSCRIBING)) {
-                            showXButton()
-                        }
+                    }
+                    updateSystemGestureExclusion()
+                    if (!item.isTucked && (isScannerModeActive || isOcrModeActive || isPhrasesDrawerActive || isTtsPlayerActive || state == State.PASTED || state == State.LOADING || state == State.RECORDING || state == State.TRANSCRIBING)) {
+                        showXButton()
                     }
                     HapticUtil.click(this@FloatingBubbleService)
                 }
@@ -2519,6 +2558,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
     internal fun showXButton() {
         if (!::bubbleXButtonController.isInitialized) return
+        untuckAnchorBubble()
         bubbleXButtonController.setUndo(isUndoMode())
         val anchor = currentAnchorBubble
         val anchorX = anchor?.windowLayoutParams?.x ?: windowLayoutParams.x
@@ -2529,7 +2569,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             screenWidth = getScreenWidth(),
             safeBottom = getSafeBottom(),
             statusBarHeight = getStatusBarHeight(),
-            onUntuck = { untuckAnchorBubble() }
+            onUntuck = {}
         )
     }
 
@@ -2543,9 +2583,19 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         bubbleXButtonController.hideImmediately()
     }
 
+    private fun pulseTargetBubble(speaking: Boolean): FloatingBubbleItem? {
+        return if (!speaking && state == State.RECORDING && ModelConfig.isMultiBubbleEnabled(this)) {
+            activeAnchorBubble?.takeIf { it in bubbleItems && it.mode == MODE_VOICE }
+                ?: bubbleItems.firstOrNull { it.mode == MODE_VOICE }
+                ?: currentAnchorBubble
+        } else {
+            currentAnchorBubble
+        }
+    }
+
     private fun updatePulsePosition() {
         if (!::bubblePulseController.isInitialized) return
-        val anchor = activeAnchorBubble ?: currentAnchorBubble
+        val anchor = pulseTargetBubble(speaking = state == State.SPEAKING)
         val anchorX = anchor?.windowLayoutParams?.x ?: windowLayoutParams.x
         val anchorY = anchor?.windowLayoutParams?.y ?: windowLayoutParams.y
         bubblePulseController.updatePosition(anchorX, anchorY)
@@ -2553,7 +2603,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
     private fun showPulseView(speaking: Boolean = false) {
         if (!::bubblePulseController.isInitialized) return
-        val anchor = activeAnchorBubble ?: currentAnchorBubble
+        val anchor = pulseTargetBubble(speaking = speaking)
         val anchorX = anchor?.windowLayoutParams?.x ?: windowLayoutParams.x
         val anchorY = anchor?.windowLayoutParams?.y ?: windowLayoutParams.y
         if (speaking) bubblePulseController.showSpeaking(anchorX, anchorY) else bubblePulseController.show(anchorX, anchorY)
@@ -3091,6 +3141,12 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             setBubbleMode(0, mode)
         }
         HapticUtil.click(this)
+        when (state) {
+            State.RECORDING -> voice.abortRecording()
+            State.TRANSCRIBING -> voice.abortTranscribing()
+            State.LOADING -> voice.abortLoading()
+            else -> Unit
+        }
         when (mode) {
             MODE_VOICE -> {
                 setState(State.IDLE)
@@ -3125,17 +3181,64 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         ocrOverlayController.dismissSnapshot(hideX = hideX)
     }
 
+    private fun deliverTextAfterOverlayFocusRelease(
+        dismissingOverlay: View?,
+        text: String,
+        autoEnter: Boolean = false,
+        onCopiedNotice: () -> Unit
+    ) {
+        pendingOverlayDeliveryCancel?.invoke()
+        pendingOverlayDeliveryCancel = null
+        val acc = VoiceAccessibilityService.instance
+        if (acc == null) {
+            deliverText(text, autoEnter, onCopiedNotice)
+            return
+        }
+        pendingOverlayDeliveryCancel = acc.awaitInputTargetReady(
+            overlayStillFocused = {
+                dismissingOverlay != null &&
+                    dismissingOverlay.isAttachedToWindow &&
+                    dismissingOverlay.hasWindowFocus()
+            }
+        ) {
+            pendingOverlayDeliveryCancel = null
+            deliverText(text, autoEnter, onCopiedNotice)
+            checkAndHideBubbleIfKeyboardClosed(animate = true)
+        }
+    }
+
     private fun handleOcrTextConfirmed(text: String) {
         if (text.isNotBlank()) {
             QuickPhrasesManager.addHistory(this, text)
         }
-        dismissOcrSnapshot(hideX = false)
+        val dismissingView = ocrOverlayController.dismissSnapshot(hideX = false, immediate = true)
         overlays.stopOcr(hideX = false)
         overlays.stopScanner(hideX = false)
 
-        deliverText(text, ModelConfig.isOcrAutoEnterEnabled(this)) {
+        deliverTextAfterOverlayFocusRelease(
+            dismissingOverlay = dismissingView,
+            text = text,
+            autoEnter = ModelConfig.isOcrAutoEnterEnabled(this)
+        ) {
             val previewMsg = if (text.length > 25) "${text.take(25)}…" else text
             ToastUtil.show(this, getString(R.string.preview_copied_with_text, previewMsg))
+        }
+    }
+
+    private fun handleSnapshotBarcodeConfirmed(code: String) {
+        HapticUtil.heavyClick(this)
+        if (code.isNotBlank()) {
+            QuickPhrasesManager.addHistory(this, code)
+        }
+        val dismissingView = scannerOverlayController.dismissSnapshot(hideX = false, immediate = true)
+        overlays.stopScanner(hideX = false)
+
+        deliverTextAfterOverlayFocusRelease(
+            dismissingOverlay = dismissingView,
+            text = code,
+            autoEnter = ModelConfig.isOcrAutoEnterEnabled(this)
+        ) {
+            ToastUtil.show(this, R.string.preview_copied_barcode)
         }
     }
 
@@ -3171,9 +3274,17 @@ class FloatingBubbleService : Service(), LifecycleOwner {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         spareBubbleView = null // 主題或螢幕設定改變後，預載的版面可能過期
+        edgeStackAnimator?.cancel()
+        snapAnimator?.cancel()
+        if (isCapsuleMenuShowing) {
+            capsuleMenuController.dismiss()
+        }
+        val kb = VoiceAccessibilityService.instance?.checkKeyboardState()
+        dynamicKeyboardTop = if (kb?.isVisible == true) kb.keyboardTop else 0
         // After a rotation the glass is rebuilt and any squish / magnet transform left over from an interrupted
         // animation is cleared, so no bubble stays deformed.
         for (item in bubbleItems) {
+            item.snapAnimator?.cancel()
             (item.btnBubble as? com.ping.verbead.ui.GlassBubbleLayout)?.rebuildGlass()
             item.btnBubble.animate().cancel()
             item.btnBubble.scaleX = 1f
@@ -3214,6 +3325,12 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         if (isOcrModeActive) {
             overlays.setOcrEnlarged(isOcrEnlarged)
         }
+        if (isOcrSnapshotActive) {
+            ocrOverlayController.updateSnapshotInsets()
+        }
+        if (isScannerSnapshotActive) {
+            scannerOverlayController.updateSnapshotInsets()
+        }
         repositionOverlays()
     }
 
@@ -3235,6 +3352,10 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             isRunning = false
             lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
 
+            safely("pendingDelivery") {
+                pendingOverlayDeliveryCancel?.invoke()
+                pendingOverlayDeliveryCancel = null
+            }
             safely("routingManager") { routingManager.stop() }
             safely("scanner") { if (::scannerOverlayController.isInitialized) scannerOverlayController.destroy() }
             safely("ocr") { if (::ocrOverlayController.isInitialized) ocrOverlayController.destroy() }
@@ -3247,14 +3368,20 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
             spareBubbleView = null
             safely("jobs") {
+                mainHandler.removeCallbacksAndMessages(null)
+                shakeChain.end()
+                edgeStackAnimator?.cancel()
                 snapAnimator?.cancel()
+                for (item in bubbleItems) {
+                    item.snapAnimator?.cancel()
+                }
                 autoHidePreviewJob?.cancel()
                 xButtonAutoHideJob?.cancel()
             }
             safely("voice") { voice.release() }
 
             for (item in bubbleItems) {
-                if (item.id != 0 && item.view.isAttachedToWindow) {
+                if (item.id != 0) {
                     removeOverlay("bubble_${item.id}", item.view)
                 }
             }

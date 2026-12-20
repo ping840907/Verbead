@@ -38,7 +38,7 @@ class BubbleStateMachine(initialState: BubbleState = BubbleState.IDLE) {
         if (state == target) return true
         return when (state) {
             BubbleState.IDLE -> true
-            BubbleState.LOADING -> target in listOf(BubbleState.RECORDING, BubbleState.IDLE, BubbleState.SCANNING)
+            BubbleState.LOADING -> target in listOf(BubbleState.RECORDING, BubbleState.IDLE, BubbleState.SCANNING, BubbleState.PASTED)
             BubbleState.RECORDING -> target in listOf(BubbleState.TRANSCRIBING, BubbleState.IDLE, BubbleState.PASTED)
             BubbleState.TRANSCRIBING -> target in listOf(BubbleState.PASTED, BubbleState.IDLE)
             BubbleState.PASTED -> true

@@ -149,6 +149,12 @@ class SpeechSettingsActivity : AppCompatActivity() {
         updateAllStatus()
     }
 
+    override fun onDestroy() {
+        sheet?.dismiss()
+        sheet = null
+        super.onDestroy()
+    }
+
     private fun bindViews() {
         toolbar = findViewById(R.id.toolbar)
 
@@ -683,7 +689,7 @@ class SpeechSettingsActivity : AppCompatActivity() {
                 // the choice is made: close the details sheet
                 sheet?.dismiss()
             } else {
-                handleDownloadButtonClick(model.id)
+                handleDownloadButtonClick(model.id, action)
             }
         }
 
@@ -829,7 +835,7 @@ class SpeechSettingsActivity : AppCompatActivity() {
         seekAudioGain.isEnabled = enabled
     }
 
-    private fun handleDownloadButtonClick(engine: String) {
+    private fun handleDownloadButtonClick(engine: String, button: MaterialButton? = null) {
         val active = ModelDownloadState.active.value
         if (active != null && active.engine == engine) {
             ModelDownloadService.cancel(this)
@@ -837,15 +843,25 @@ class SpeechSettingsActivity : AppCompatActivity() {
         }
         val model = AsrCatalog.byId(engine) ?: return
         val target = ModelDownloadSpec.forEngine(engine)
+        button?.isEnabled = false
         lifecycleScope.launch {
-            val totalBytes = withContext(Dispatchers.IO) { downloader.estimateTotalBytes(target) }
-            val totalMb = totalBytes / 1024 / 1024
+            val totalBytes = try {
+                withContext(Dispatchers.IO) { downloader.estimateTotalBytes(target) }
+            } finally {
+                button?.isEnabled = true
+            }
+            if (isFinishing || isDestroyed) return@launch
             val ready = ModelConfig.isModelReady(this@SpeechSettingsActivity, model)
             val action = if (ready) R.string.common_redownload else R.string.common_download
+            val message = if (totalBytes < 0) {
+                getString(R.string.settings_ocr_download_message, getString(R.string.common_size_unknown))
+            } else {
+                getString(R.string.settings_speech_download_message, (totalBytes / 1024 / 1024).coerceAtLeast(1))
+            }
 
             AlertDialog.Builder(this@SpeechSettingsActivity)
                 .setTitle(getString(if (ready) R.string.settings_speech_redownload_title else R.string.settings_speech_download_title, model.name))
-                .setMessage(getString(R.string.settings_speech_download_message, totalMb))
+                .setMessage(message)
                 .setPositiveButton(action) { _, _ ->
                     HapticUtil.click(this@SpeechSettingsActivity)
                     requestNotifAndStartDownload(engine)
@@ -867,6 +883,7 @@ class SpeechSettingsActivity : AppCompatActivity() {
     }
 
     private fun beginDownload(engine: String) {
+        if (ModelDownloadState.active.value != null) return
         ModelDownloadService.start(this, engine)
         for (views in viewsOf(engine)) drawDownload(views, engine, -1, getString(R.string.common_connecting))
     }

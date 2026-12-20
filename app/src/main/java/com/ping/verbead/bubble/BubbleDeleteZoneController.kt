@@ -263,15 +263,21 @@ class BubbleDeleteZoneController(
         }
     }
 
+    private var pendingBurstComplete: (() -> Unit)? = null
+
     /**
      * Plays a deletion burst / shrink confirmation effect when a bubble is dropped in the zone.
      */
     fun playDeleteBurst(onComplete: () -> Unit) {
+        isShowing = false
+        isAttracted = false
+        isLocked = false
         val target = containerTarget ?: run {
             hide(animated = false, onComplete = onComplete)
             return
         }
 
+        pendingBurstComplete = onComplete
         HapticUtil.heavyClick(context)
         target.animate().setListener(null).cancel()
         target.animate()
@@ -280,7 +286,9 @@ class BubbleDeleteZoneController(
             .alpha(0f)
             .setDuration(160L)
             .withEndAction {
-                hide(animated = false, onComplete = onComplete)
+                val cb = pendingBurstComplete
+                pendingBurstComplete = null
+                hide(animated = false, onComplete = cb)
             }
             .start()
     }
@@ -353,5 +361,8 @@ class BubbleDeleteZoneController(
                 Log.w(TAG, "Failed to remove delete zone view", e)
             }
         }
+        val cb = pendingBurstComplete
+        pendingBurstComplete = null
+        cb?.invoke()
     }
 }

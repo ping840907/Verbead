@@ -87,4 +87,13 @@ class BubbleStateMachineTest {
         sm.transitionTo(BubbleState.RECORDING)
         assertFalse(sm.canTransitionTo(BubbleState.SPEAKING))
     }
+
+    @Test
+    fun testLoadingCanTransitionToPasted() {
+        val sm = BubbleStateMachine()
+        assertTrue(sm.transitionTo(BubbleState.LOADING))
+        assertTrue(sm.canTransitionTo(BubbleState.PASTED))
+        assertTrue(sm.transitionTo(BubbleState.PASTED))
+        assertEquals(BubbleState.PASTED, sm.state)
+    }
 }

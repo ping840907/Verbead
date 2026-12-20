@@ -441,6 +441,9 @@
     <string name="tts_speed_desc">Reading speed</string>
     <string name="tts_prev_desc">Previous sentence</string>
     <string name="tts_next_desc">Next sentence</string>
+    <string name="tts_voice_minus" translatable="false">−</string>
+    <string name="tts_voice_plus" translatable="false">+</string>
+    <string name="tts_speed_default" translatable="false">1.0x</string>
     <string name="tts_play_desc">Play</string>
     <string name="tts_pause_desc">Pause</string>
     <string name="settings_cat_tts_title">Read aloud</string>

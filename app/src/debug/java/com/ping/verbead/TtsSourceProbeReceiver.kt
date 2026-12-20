@@ -149,7 +149,13 @@ class TtsSourceProbeReceiver : BroadcastReceiver() {
             null
         }
         Log.i(TAG, "COPY performAction=$ok clipboard=${clip?.let { "\"${it.take(60)}\" (${it.length} chars)" } ?: "unreadable"}")
-        runCatching { if (before != null) cm.setPrimaryClip(before) else cm.clearPrimaryClip() }
+        runCatching {
+            if (before != null) {
+                cm.setPrimaryClip(before)
+            } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+                cm.clearPrimaryClip()
+            }
+        }
     }
 
     /** Full-screen OCR, to compare with what the node tree gave. */

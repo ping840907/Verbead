@@ -32,7 +32,64 @@ class OcrBoxesOverlayView @JvmOverloads constructor(
         val confidence: Float = 1.0f
     )
 
+    companion object {
+        /**
+         * Resolution-independent reading-order clustering for OCR bounding boxes.
+         * Uses overlap ratios instead of fixed pixel buckets so high-res screenshots keep exact row/column order.
+         */
+        fun sortRectIndicesInReadingOrder(rects: List<RectF>, indices: Collection<Int>): List<Int> {
+            if (indices.isEmpty()) return emptyList()
+            val verticalCount = rects.count { (it.bottom - it.top) > (it.right - it.left) * 1.1f }
+            val isMostlyVertical = verticalCount > rects.size / 2
+
+            if (isMostlyVertical) {
+                val sortedByX = indices.sortedByDescending { (rects[it].left + rects[it].right) * 0.5f }
+                val columns = mutableListOf<MutableList<Int>>()
+                for (idx in sortedByX) {
+                    val r = rects[idx]
+                    val col = columns.lastOrNull { group ->
+                        val colLeft = group.minOf { rects[it].left }
+                        val colRight = group.maxOf { rects[it].right }
+                        val colW = (colRight - colLeft).coerceAtLeast(1f)
+                        val rW = (r.right - r.left).coerceAtLeast(1f)
+                        val overlap = min(colRight, r.right) - max(colLeft, r.left)
+                        overlap >= 0.4f * min(colW, rW)
+                    }
+                    if (col != null) {
+                        col.add(idx)
+                    } else {
+                        columns.add(mutableListOf(idx))
+                    }
+                }
+                return columns.flatMap { col -> col.sortedBy { rects[it].top } }
+            } else {
+                val sortedByY = indices.sortedBy { (rects[it].top + rects[it].bottom) * 0.5f }
+                val rows = mutableListOf<MutableList<Int>>()
+                for (idx in sortedByY) {
+                    val r = rects[idx]
+                    val row = rows.lastOrNull { group ->
+                        val rowTop = group.minOf { rects[it].top }
+                        val rowBottom = group.maxOf { rects[it].bottom }
+                        val rowH = (rowBottom - rowTop).coerceAtLeast(1f)
+                        val rH = (r.bottom - r.top).coerceAtLeast(1f)
+                        val overlap = min(rowBottom, r.bottom) - max(rowTop, r.top)
+                        overlap >= 0.4f * min(rowH, rH)
+                    }
+                    if (row != null) {
+                        row.add(idx)
+                    } else {
+                        rows.add(mutableListOf(idx))
+                    }
+                }
+                return rows.flatMap { row -> row.sortedBy { rects[it].left } }
+            }
+        }
+    }
+
     private val boxes = mutableListOf<TextBoundingBox>()
+    private var sourceRects: List<RectF> = emptyList()
+    private var sourceBitmapWidth: Int = 0
+    private var sourceBitmapHeight: Int = 0
     // Preserves selection sequence (order of selection: 1st, 2nd, 3rd...)
     private val selectedIndices = mutableListOf<Int>()
 
@@ -111,40 +168,80 @@ class OcrBoxesOverlayView @JvmOverloads constructor(
         dragCandidateIndices.clear()
         marqueeRect.set(0f, 0f, 0f, 0f)
         isDragging = false
+        lastTappedIndex = -1
+        lastTapTime = 0L
         invalidate()
         onSelectionChanged?.invoke(emptyList())
     }
 
-    fun setDetectedBoxes(rects: List<RectF>, bitmapWidth: Int, bitmapHeight: Int) {
-        post {
-            val vw = width
-            val vh = height
-            if (vw <= 0 || vh <= 0 || bitmapWidth <= 0 || bitmapHeight <= 0) return@post
-            val scale = minOf(vw.toFloat() / bitmapWidth, vh.toFloat() / bitmapHeight)
-            val dw = bitmapWidth * scale
-            val dh = bitmapHeight * scale
-            val dx = (vw - dw) / 2f
-            val dy = (vh - dh) / 2f
+    private fun computeDisplayRect(r: RectF, vw: Int, vh: Int, bitmapWidth: Int, bitmapHeight: Int): RectF {
+        val scale = minOf(vw.toFloat() / bitmapWidth, vh.toFloat() / bitmapHeight)
+        val dw = bitmapWidth * scale
+        val dh = bitmapHeight * scale
+        val dx = (vw - dw) / 2f
+        val dy = (vh - dh) / 2f
+        return RectF(
+            dx + r.left * scale,
+            dy + r.top * scale,
+            dx + r.right * scale,
+            dy + r.bottom * scale
+        )
+    }
 
-            val mapped = rects.map { r ->
-                val disp = RectF(
-                    dx + r.left * scale,
-                    dy + r.top * scale,
-                    dx + r.right * scale,
-                    dy + r.bottom * scale
-                )
-                TextBoundingBox(r, disp)
+    private fun remapDisplayRects(preserveSelection: Boolean) {
+        val vw = width
+        val vh = height
+        if (vw <= 0 || vh <= 0 || sourceBitmapWidth <= 0 || sourceBitmapHeight <= 0) return
+        if (preserveSelection && boxes.isNotEmpty()) {
+            for (box in boxes) {
+                box.displayRect = computeDisplayRect(box.originalRect, vw, vh, sourceBitmapWidth, sourceBitmapHeight)
+            }
+            invalidate()
+        } else if (sourceRects.isNotEmpty()) {
+            val mapped = sourceRects.map { r ->
+                TextBoundingBox(r, computeDisplayRect(r, vw, vh, sourceBitmapWidth, sourceBitmapHeight))
             }
             setBoxes(mapped)
         }
     }
 
-    fun clearBoxes() {
-        boxes.clear()
+    fun setDetectedBoxes(rects: List<RectF>, bitmapWidth: Int, bitmapHeight: Int) {
+        sourceRects = rects.map { RectF(it) }
+        sourceBitmapWidth = bitmapWidth
+        sourceBitmapHeight = bitmapHeight
         selectedIndices.clear()
         dragCandidateIndices.clear()
         marqueeRect.set(0f, 0f, 0f, 0f)
         isDragging = false
+        lastTappedIndex = -1
+        lastTapTime = 0L
+        if (width > 0 && height > 0 && bitmapWidth > 0 && bitmapHeight > 0) {
+            remapDisplayRects(preserveSelection = false)
+        } else {
+            boxes.clear()
+            invalidate()
+            onSelectionChanged?.invoke(emptyList())
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && sourceRects.isNotEmpty()) {
+            remapDisplayRects(preserveSelection = boxes.isNotEmpty())
+        }
+    }
+
+    fun clearBoxes() {
+        boxes.clear()
+        sourceRects = emptyList()
+        sourceBitmapWidth = 0
+        sourceBitmapHeight = 0
+        selectedIndices.clear()
+        dragCandidateIndices.clear()
+        marqueeRect.set(0f, 0f, 0f, 0f)
+        isDragging = false
+        lastTappedIndex = -1
+        lastTapTime = 0L
         invalidate()
         onSelectionChanged?.invoke(emptyList())
     }
@@ -157,35 +254,8 @@ class OcrBoxesOverlayView @JvmOverloads constructor(
      * - For predominantly vertical columns: sorted right-to-left, top-to-bottom.
      * - For horizontal lines: sorted top-to-bottom, left-to-right.
      */
-    fun sortIndicesInReadingOrder(indices: Collection<Int>): List<Int> {
-        if (indices.isEmpty()) return emptyList()
-        val verticalCount = boxes.count { it.originalRect.height() > it.originalRect.width() * 1.1f }
-        val isMostlyVertical = verticalCount > boxes.size / 2
-
-        return indices.sortedWith { i1, i2 ->
-            val r1 = boxes[i1].originalRect
-            val r2 = boxes[i2].originalRect
-            if (isMostlyVertical) {
-                // Group columns by X position band (right to left)
-                val colBand1 = (r1.right / 35).toInt()
-                val colBand2 = (r2.right / 35).toInt()
-                if (colBand1 != colBand2) {
-                    colBand2.compareTo(colBand1) // Right to left
-                } else {
-                    r1.top.compareTo(r2.top) // Top to bottom within column
-                }
-            } else {
-                // Group rows by Y position band (top to bottom)
-                val rowBand1 = (r1.top / 25).toInt()
-                val rowBand2 = (r2.top / 25).toInt()
-                if (rowBand1 != rowBand2) {
-                    rowBand1.compareTo(rowBand2) // Top to bottom
-                } else {
-                    r1.left.compareTo(r2.left) // Left to right within row
-                }
-            }
-        }
-    }
+    fun sortIndicesInReadingOrder(indices: Collection<Int>): List<Int> =
+        sortRectIndicesInReadingOrder(boxes.map { it.originalRect }, indices)
 
     /**
      * Selects all detected boxes in natural reading order.
@@ -316,6 +386,8 @@ class OcrBoxesOverlayView @JvmOverloads constructor(
                 if (isDragging) {
                     isDragging = false
                     marqueeRect.set(0f, 0f, 0f, 0f)
+                    lastTappedIndex = -1
+                    lastTapTime = 0L
 
                     if (dragCandidateIndices.isNotEmpty()) {
                         val sortedNewCandidates = sortIndicesInReadingOrder(dragCandidateIndices)
@@ -334,14 +406,31 @@ class OcrBoxesOverlayView @JvmOverloads constructor(
                     return true
                 }
 
-                // Normal tap / double-tap handling
+                // Normal tap / double-tap handling: exact containment first, then nearest padded box
                 val touchX = event.x
                 val touchY = event.y
-                val pad = 8f * density
-                val hitIndex = boxes.indexOfFirst { box ->
-                    val r = box.displayRect
-                    touchX >= r.left - pad && touchX <= r.right + pad &&
-                    touchY >= r.top - pad && touchY <= r.bottom + pad
+                val exactHit = boxes.indexOfFirst { it.displayRect.contains(touchX, touchY) }
+                val hitIndex = if (exactHit >= 0) {
+                    exactHit
+                } else {
+                    val pad = 8f * density
+                    var bestIdx = -1
+                    var bestDistSq = Float.MAX_VALUE
+                    for (i in boxes.indices) {
+                        val r = boxes[i].displayRect
+                        if (touchX >= r.left - pad && touchX <= r.right + pad &&
+                            touchY >= r.top - pad && touchY <= r.bottom + pad
+                        ) {
+                            val dx = touchX - r.centerX()
+                            val dy = touchY - r.centerY()
+                            val distSq = dx * dx + dy * dy
+                            if (distSq < bestDistSq) {
+                                bestDistSq = distSq
+                                bestIdx = i
+                            }
+                        }
+                    }
+                    bestIdx
                 }
 
                 if (hitIndex >= 0) {
@@ -371,6 +460,9 @@ class OcrBoxesOverlayView @JvmOverloads constructor(
                     invalidate()
                     onSelectionChanged?.invoke(selectedIndices.toList())
                     return true
+                } else {
+                    lastTappedIndex = -1
+                    lastTapTime = 0L
                 }
             }
 

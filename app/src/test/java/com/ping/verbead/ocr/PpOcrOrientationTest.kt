@@ -187,5 +187,30 @@ class PpOcrOrientationTest {
         )
         assertTrue(adopt)
     }
+
+    @Test
+    fun testSingleUprightCjkProtectedWithoutDoubleCounting() {
+        // 單個正向中文字：valid0 必須為 1（不可重複計算成 2），因此 conf0=0.72f 時即使 180 度達 0.90f 也不翻轉
+        val adopt = PpOcrEngine.shouldAdopt180Rotation(
+            text0 = "田",
+            conf0 = 0.72f,
+            text180 = "口",
+            conf180 = 0.90f
+        )
+        assertFalse(adopt)
+    }
+
+    @Test
+    fun testOneCjkVsTwoLowerConfidence180CjkNotFlipped() {
+        // 1 字正向高信心（valid0=1, conf=0.85）對比 2 字倒立較低信心（valid180=2, conf=0.82）
+        // 差距應為 +1 字（走 5b 嚴格分支），而非被重複計算成 +2 字誤走 5a
+        val adopt = PpOcrEngine.shouldAdopt180Rotation(
+            text0 = "日",
+            conf0 = 0.85f,
+            text180 = "口口",
+            conf180 = 0.82f
+        )
+        assertFalse(adopt)
+    }
 }
 

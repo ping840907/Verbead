@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 /**
@@ -58,6 +59,8 @@ class AudioRoutingManager(private val context: Context) {
     private var isScoActive = false
     @Volatile
     private var isScoConnected = false
+    @Volatile
+    private var changedAudioMode = false
     private var isListening = false
 
     private var commDeviceListener: Any? = null
@@ -310,7 +313,10 @@ class AudioRoutingManager(private val context: Context) {
         // 4. Activate Communication Routing for Bluetooth Headset
         if (isBluetooth) {
             try {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) {
+                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+                    changedAudioMode = true
+                }
                 delay(30L) // Small pause between mode switch and device routing to avoid HAL race condition
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && commDevice != null) {
@@ -343,6 +349,9 @@ class AudioRoutingManager(private val context: Context) {
                         Log.w(TAG, "Bluetooth SCO off-call is not available on this device")
                     }
                 }
+            } catch (e: CancellationException) {
+                releaseAfterRecording()
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to prepare Bluetooth audio routing: ${e.message}", e)
             }
@@ -466,9 +475,11 @@ class AudioRoutingManager(private val context: Context) {
             Log.w(TAG, "Failed to release Bluetooth SCO: ${e.message}")
         } finally {
             isScoActive = false
+            isScoConnected = false
             try {
-                if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                if (changedAudioMode) {
                     audioManager.mode = AudioManager.MODE_NORMAL
+                    changedAudioMode = false
                     Log.i(TAG, "Audio mode reset to MODE_NORMAL")
                 }
             } catch (e: Exception) {

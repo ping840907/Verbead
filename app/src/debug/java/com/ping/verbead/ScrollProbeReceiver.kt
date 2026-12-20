@@ -58,7 +58,11 @@ class ScrollProbeReceiver : BroadcastReceiver() {
         val ok = when (mode) {
             "forward" -> target.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
             "down" -> target.performAction(AccessibilityAction.ACTION_SCROLL_DOWN.id)
-            "pagedown" -> target.performAction(AccessibilityAction.ACTION_PAGE_DOWN.id)
+            "pagedown" -> if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                target.performAction(AccessibilityAction.ACTION_PAGE_DOWN.id)
+            } else {
+                false
+            }
             else -> false
         }
         Log.i(TAG, "performed $mode on ${target.className}: $ok")

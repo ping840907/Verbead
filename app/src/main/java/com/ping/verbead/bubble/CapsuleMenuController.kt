@@ -226,8 +226,10 @@ class CapsuleMenuController(
         try {
             windowManager.addView(menu, capsuleLayoutParams)
             isShowing = true
+            isDismissing = false
         } catch (e: Exception) {
             Log.w(TAG, "Failed to add capsuleMenuView", e)
+            listener.onDismissed()
             return
         }
 
@@ -298,12 +300,15 @@ class CapsuleMenuController(
         }
     }
 
+    private var isDismissing: Boolean = false
+
     /**
      * Handles finger release after drag gesture.
      */
     fun finishDrag(rawX: Float, rawY: Float) {
         val menu = capsuleMenuView ?: return
-        if (!isShowing) return
+        if (!isShowing || isDismissing) return
+        isDismissing = true
 
         val targetMode = indexToMode(currentHoveredIndex, activeModes)
         val isModeChanged = (targetMode != currentMode)
@@ -342,6 +347,8 @@ class CapsuleMenuController(
      * Handles clicking directly on a menu item.
      */
     fun selectMode(mode: Int) {
+        if (!isShowing || isDismissing) return
+        isDismissing = true
         val targetIndex = modeToIndex(mode, activeModes)
         HapticUtil.click(context)
 
@@ -380,6 +387,7 @@ class CapsuleMenuController(
         val menu = capsuleMenuView
         if (!isShowing && (menu == null || !menu.isAttachedToWindow)) return
         isShowing = false
+        isDismissing = false
 
         menu?.findViewById<LinearLayout>(R.id.layout_capsule_pill)?.animate()?.cancel()
 

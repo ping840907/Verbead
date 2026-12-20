@@ -44,6 +44,8 @@ object OverlayWindowSwap {
     /** Frames to wait before the old window is removed, once it no longer matters what it shows. */
     private const val FRAMES_BEFORE_REMOVAL = 3
 
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
     private class Snapshot(val image: Bitmap, val camera: Bitmap?)
 
     /**
@@ -136,8 +138,11 @@ object OverlayWindowSwap {
             if (shrunken != null) placeholder?.setImageBitmap(shrunken)
             // 2) one frame later the new window is shown over the same pixels, and the old one can go
             Choreographer.getInstance().postFrameCallback {
-                new.alpha = 1f
+                if (windowManager.isViewAdded(new) && new.isAttachedToWindow) {
+                    new.alpha = 1f
+                }
                 afterFrames(FRAMES_BEFORE_REMOVAL) {
+                    placeholder?.setImageBitmap(null)
                     removeWindow(windowManager, old)
                     shrunken?.let { if (!it.isRecycled) it.recycle() }
                     finish()
@@ -214,23 +219,36 @@ object OverlayWindowSwap {
     private fun afterFirstFrame(view: View, action: () -> Unit) {
         val choreographer = Choreographer.getInstance()
         var done = false
-        fun run() {
-            if (done) return
-            done = true
-            action()
-        }
         var sawFirstFrame = false
+        lateinit var timeout: Runnable
         val listener = object : ViewTreeObserver.OnDrawListener {
             override fun onDraw() {
                 if (sawFirstFrame) return
                 sawFirstFrame = true
                 // a listener may not be removed while it runs
-                view.post { if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnDrawListener(this) }
-                choreographer.postFrameCallback { run() }
+                mainHandler.post {
+                    if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnDrawListener(this)
+                }
+                choreographer.postFrameCallback {
+                    if (!done) {
+                        done = true
+                        mainHandler.removeCallbacks(timeout)
+                        action()
+                    }
+                }
+            }
+        }
+        timeout = Runnable {
+            if (!done) {
+                done = true
+                mainHandler.post {
+                    if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnDrawListener(listener)
+                }
+                action()
             }
         }
         view.viewTreeObserver.addOnDrawListener(listener)
-        view.postDelayed({ run() }, FIRST_FRAME_TIMEOUT_MS)
+        mainHandler.postDelayed(timeout, FIRST_FRAME_TIMEOUT_MS)
     }
 
     private fun afterFrames(count: Int, action: () -> Unit) {

@@ -46,6 +46,25 @@ fun WindowManager.safeOverlayInsets(context: Context): Rect {
 }
 
 /**
+ * Full-screen snapshot overlay flags: focusable so Back key / gesture can dismiss it,
+ * while FLAG_ALT_FOCUSABLE_IM keeps it from disturbing the underlying app's IME session.
+ */
+const val SNAPSHOT_OVERLAY_FLAGS: Int =
+    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+        WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+
+/**
+ * Releases window focus and touch from a snapshot overlay.
+ * Clears FLAG_ALT_FOCUSABLE_IM when adding FLAG_NOT_FOCUSABLE, because the combined
+ * pair inverts WindowManager.LayoutParams.mayUseInputMethod() back to true.
+ */
+fun releaseOverlayFocusFlags(flags: Int): Int =
+    (flags and WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM.inv()) or
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+
+/**
  * 讓全螢幕懸浮視窗可攔截系統返回手勢 / 返回鍵（支援 Android 13+ OnBackInvokedCallback 與舊版 KEYCODE_BACK）。
  * 回傳清理函式，請於視窗關閉前呼叫以取消註冊。
  */
@@ -98,6 +117,9 @@ fun View.installOverlayBackHandler(onBack: () -> Unit): () -> Unit {
 
     return {
         setOnKeyListener(null)
+        clearFocus()
+        isFocusable = false
+        isFocusableInTouchMode = false
         attachListener?.let { removeOnAttachStateChangeListener(it) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backCallback?.let { cb ->

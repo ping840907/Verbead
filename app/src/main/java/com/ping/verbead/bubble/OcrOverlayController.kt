@@ -2,8 +2,10 @@ package com.ping.verbead.bubble
 
 import com.ping.verbead.util.isViewAdded
 import android.annotation.SuppressLint
+import com.ping.verbead.util.SNAPSHOT_OVERLAY_FLAGS
 import com.ping.verbead.util.allowDisplayCutout
 import com.ping.verbead.util.installOverlayBackHandler
+import com.ping.verbead.util.releaseOverlayFocusFlags
 import com.ping.verbead.util.safeOverlayInsets
 import android.content.Context
 import android.content.Intent
@@ -88,7 +90,9 @@ class OcrOverlayController(
         private const val MODE_OCR = CapsuleMenuController.MODE_OCR
     }
 
-    private val ppOcrEngine by lazy { PpOcrEngine(context) }
+    private var ppOcrEngine: PpOcrEngine? = null
+    private fun getOcrEngine(): PpOcrEngine =
+        ppOcrEngine ?: PpOcrEngine(context).also { ppOcrEngine = it }
 
     private var ocrWindowView: View? = null
     private var ocrWindowLayoutParams: WindowManager.LayoutParams? = null
@@ -97,10 +101,14 @@ class OcrOverlayController(
     private var ocrSnapshotLayoutParams: WindowManager.LayoutParams? = null
     private var currentSnapshotBitmap: Bitmap? = null
     private var snapshotBackCleanup: (() -> Unit)? = null
+    private var detectJob: Job? = null
+    private var recognizeJob: Job? = null
 
+    @Volatile
     var isModeActive: Boolean = false
         private set
 
+    @Volatile
     var isSnapshotActive: Boolean = false
         private set
 
@@ -117,6 +125,7 @@ class OcrOverlayController(
     private var cameraExecutor: ExecutorService? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
+    private var previewUseCase: Preview? = null
 
     fun start(
         anchorY: Int,
@@ -135,16 +144,21 @@ class OcrOverlayController(
         if (ModelConfig.isOcrReady(context)) {
             scope.launch(Dispatchers.Default) {
                 try {
-                    ppOcrEngine.warmUp()
+                    getOcrEngine().warmUp()
                 } catch (e: Throwable) {
                     Log.w(TAG, "OCR warm-up failed: ${e.message}")
                 }
             }
         }
 
-        if (ocrWindowView == null) {
-            ocrWindowView = LayoutInflater.from(context).inflate(R.layout.layout_floating_ocr, null)
+        ocrWindowView?.let { existing ->
+            existing.animate().cancel()
+            if (windowManager.isViewAdded(existing)) {
+                runCatching { windowManager.removeViewImmediate(existing) }
+            }
+            ocrWindowView = null
         }
+        ocrWindowView = LayoutInflater.from(context).inflate(R.layout.layout_floating_ocr, null)
         val ocr = ocrWindowView ?: return
         (ocr.findViewById<View>(R.id.layout_ocr_root) as? com.ping.verbead.ui.GlassLinearLayout)?.refreshPanelStyle()
         if (com.ping.verbead.util.AppTheme.isExpressive(context)) {
@@ -162,7 +176,7 @@ class OcrOverlayController(
         val bubbleWidthPx = (60 * density).toInt()
         val gap = (10 * density).toInt()
 
-        isEnlarged = false
+        isEnlarged = ModelConfig.isCameraEnlarged(context, MODE_OCR)
         val maxAvailableWidth = screenWidth - bubbleWidthPx - gap - (12 * density).toInt()
         val maxWindowWidth = (340 * density).toInt().coerceIn((200 * density).toInt(), maxAvailableWidth)
         val ocrWidth = if (isEnlarged) {
@@ -216,7 +230,7 @@ class OcrOverlayController(
 
         btnClose.setOnClickListener {
             HapticUtil.click(context)
-            stop()
+            stop(isDockedOnRight = currentIsDockedOnRight)
         }
 
         btnScreen.setOnClickListener {
@@ -318,12 +332,14 @@ class OcrOverlayController(
         try {
             cameraProvider?.unbindAll()
             camera = null
+            previewUseCase = null
         } catch (e: Exception) {
             Log.w(TAG, "Failed to unbind cameraProvider in stop", e)
         }
 
         val density = context.resources.displayMetrics.density
         val targetTranslationX = if (isDockedOnRight) (40 * density) else -(40 * density)
+        ocr.animate().cancel()
         ocr.animate()
             .alpha(0f)
             .translationX(targetTranslationX)
@@ -338,7 +354,9 @@ class OcrOverlayController(
                         Log.w(TAG, "Failed to remove ocrWindowView", e)
                     }
                 }
-                ocrWindowView = null
+                if (ocrWindowView === ocr) {
+                    ocrWindowView = null
+                }
                 listener.onOcrClosed(hideX)
             }
             .start()
@@ -396,7 +414,7 @@ class OcrOverlayController(
         val targetGravity = if (isDockedOnRight) (Gravity.TOP or Gravity.RIGHT) else (Gravity.TOP or Gravity.LEFT)
         val targetX = bubbleWidthPx + gap
 
-        if (isDockedOnRight && lp.width != targetWidth && ocr.isAttachedToWindow) {
+        if (isDockedOnRight && lp.width != targetWidth && windowManager.isViewAdded(ocr)) {
             btnScale?.setImageResource(if (enlarged) R.drawable.ic_fullscreen_exit else R.drawable.ic_fullscreen)
             (rootPanel.layoutParams as? FrameLayout.LayoutParams)?.apply {
                 width = targetWidth
@@ -427,6 +445,9 @@ class OcrOverlayController(
             if (swapped != null) {
                 ocrWindowView = swapped
                 ocrWindowLayoutParams = newLp
+                swapped.findViewById<PreviewView>(R.id.ocr_view_finder)?.let {
+                    previewUseCase?.setSurfaceProvider(it.surfaceProvider)
+                }
                 return
             }
         }
@@ -447,7 +468,7 @@ class OcrOverlayController(
             lp.y = targetY
             lp.gravity = targetGravity
             lp.x = targetX
-            if (ocr.isAttachedToWindow) {
+            if (windowManager.isViewAdded(ocr)) {
                 try {
                     windowManager.updateViewLayout(ocr, lp)
                 } catch (e: Exception) {
@@ -539,10 +560,18 @@ class OcrOverlayController(
         showSnapshotView(bitmap)
     }
 
+    fun updateSnapshotInsets() {
+        val ocrView = ocrSnapshotView ?: return
+        if (!isSnapshotActive) return
+        val safeInsets = windowManager.safeOverlayInsets(context)
+        ocrView.setPadding(safeInsets.left, safeInsets.top, safeInsets.right, safeInsets.bottom)
+    }
+
     private fun showSnapshotView(bitmap: Bitmap) {
-        currentSnapshotBitmap?.let {
-            if (!it.isRecycled) it.recycle()
-        }
+        detectJob?.cancel()
+        detectJob = null
+        recognizeJob?.cancel()
+        recognizeJob = null
         currentSnapshotBitmap = bitmap
 
         if (ocrSnapshotView == null) {
@@ -557,18 +586,18 @@ class OcrOverlayController(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            SNAPSHOT_OVERLAY_FLAGS,
             PixelFormat.TRANSLUCENT
         ).apply {
             allowDisplayCutout()
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
         }
 
+        ocrView.alpha = 1f
         snapshotBackCleanup?.invoke()
         snapshotBackCleanup = ocrView.installOverlayBackHandler {
             HapticUtil.click(context)
-            dismissSnapshot()
+            dismissSnapshot(hideX = !isModeActive)
         }
 
         val ivSnapshot = ocrView.findViewById<ImageView>(R.id.iv_ocr_snapshot)
@@ -591,25 +620,27 @@ class OcrOverlayController(
 
         btnCloseOcr.setOnClickListener {
             HapticUtil.click(context)
-            dismissSnapshot()
+            dismissSnapshot(hideX = !isModeActive)
         }
 
         boxesOverlay.onSelectionChanged = { selectedIndices ->
             val count = selectedIndices.size
             if (count > 0) {
+                bottomBar.animate().cancel()
                 if (bottomBar.visibility != View.VISIBLE) {
                     bottomBar.visibility = View.VISIBLE
                     bottomBar.alpha = 0f
                     bottomBar.translationY = 30f
-                    bottomBar.animate()
-                        .alpha(1f)
-                        .translationY(0f)
-                        .setDuration(160)
-                        .start()
                 }
+                bottomBar.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(160)
+                    .start()
                 tvStatus.text = context.getString(R.string.ocr_overlay_selected_count, count)
                 btnConfirm.text = if (count == 1) context.getString(R.string.ocr_snapshot_recognize_and_input) else context.getString(R.string.ocr_overlay_confirm_with_count, count)
             } else {
+                bottomBar.animate().cancel()
                 if (bottomBar.visibility == View.VISIBLE) {
                     bottomBar.animate()
                         .alpha(0f)
@@ -647,30 +678,33 @@ class OcrOverlayController(
             }
         }
 
-        var detectJob: Job? = null
         fun startDetection(targetBitmap: Bitmap, statusPrefix: String = context.getString(R.string.ocr_snapshot_detecting)) {
             detectJob?.cancel()
+            recognizeJob?.cancel()
+            recognizeJob = null
             boxesOverlay.clearBoxes()
+            bottomBar.animate().cancel()
             bottomBar.visibility = View.GONE
             tvStatus.text = statusPrefix
             progress.visibility = View.VISIBLE
 
             detectJob = scope.launch {
                 try {
-                    if (!ppOcrEngine.isReady) {
-                        val loaded = ppOcrEngine.load()
-                        if (!loaded) {
-                            progress.visibility = View.GONE
-                            val reason = ppOcrEngine.lastLoadError ?: context.getString(R.string.ocr_overlay_model_check_files)
-                            tvStatus.text = context.getString(R.string.ocr_overlay_model_load_failed, reason)
-                            return@launch
-                        }
+                    val engine = getOcrEngine()
+                    val loaded = engine.load()
+                    if (!loaded) {
+                        if (!isSnapshotActive || currentSnapshotBitmap !== targetBitmap) return@launch
+                        progress.visibility = View.GONE
+                        val reason = engine.lastLoadError ?: context.getString(R.string.ocr_overlay_model_check_files)
+                        tvStatus.text = context.getString(R.string.ocr_overlay_model_load_failed, reason)
+                        return@launch
                     }
 
                     val detectedRects = withContext(Dispatchers.Default) {
-                        ppOcrEngine.detectText(targetBitmap)
+                        engine.detectText(targetBitmap)
                     }
 
+                    if (!isSnapshotActive || currentSnapshotBitmap !== targetBitmap) return@launch
                     progress.visibility = View.GONE
                     if (detectedRects.isEmpty()) {
                         tvStatus.text = context.getString(R.string.ocr_overlay_no_text_found)
@@ -679,7 +713,9 @@ class OcrOverlayController(
                         boxesOverlay.setDetectedBoxes(detectedRects, targetBitmap.width, targetBitmap.height)
                     }
                 } catch (e: Throwable) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
                     Log.e(TAG, "OCR detection error: ${e.message}", e)
+                    if (!isSnapshotActive || currentSnapshotBitmap !== targetBitmap) return@launch
                     progress.visibility = View.GONE
                     tvStatus.text = context.getString(R.string.ocr_overlay_process_error, e.javaClass.simpleName, e.localizedMessage ?: e.message ?: context.getString(R.string.common_unknown_error))
                 }
@@ -694,9 +730,6 @@ class OcrOverlayController(
             val matrix = Matrix().apply { postRotate(180f) }
             val rotated = Bitmap.createBitmap(current, 0, 0, current.width, current.height, matrix, true)
             currentSnapshotBitmap = rotated
-            if (current !== rotated) {
-                current.recycle()
-            }
 
             ivSnapshot.setImageBitmap(rotated)
             startDetection(rotated, context.getString(R.string.ocr_overlay_rotated_redetecting))
@@ -707,7 +740,9 @@ class OcrOverlayController(
         frameContainer.scaleY = 0.6f
 
         try {
-            windowManager.addView(ocrView, ocrSnapshotLayoutParams)
+            if (!windowManager.isViewAdded(ocrView)) {
+                windowManager.addView(ocrView, ocrSnapshotLayoutParams)
+            }
             isSnapshotActive = true
             listener.onShowXButton()
 
@@ -731,23 +766,25 @@ class OcrOverlayController(
         tvStatus: TextView,
         progress: ProgressBar
     ) {
-        if (boxes.isEmpty()) return
+        if (boxes.isEmpty() || recognizeJob?.isActive == true) return
 
         tvStatus.text = if (boxes.size == 1) context.getString(R.string.ocr_overlay_recognizing_one) else context.getString(R.string.ocr_overlay_recognizing_many, boxes.size)
         progress.visibility = View.VISIBLE
 
-        scope.launch {
+        recognizeJob = scope.launch {
             try {
+                val engine = getOcrEngine()
                 val recognizedBlocks = mutableListOf<OcrBlock>()
                 withContext(Dispatchers.Default) {
                     for (box in boxes) {
-                        val text = ppOcrEngine.recognizeBox(bitmap, box.originalRect)
+                        val text = engine.recognizeBox(bitmap, box.originalRect)
                         if (text.isNotBlank()) {
                             recognizedBlocks.add(OcrBlock(text = text.trim(), rect = box.originalRect))
                         }
                     }
                 }
 
+                if (!isSnapshotActive || currentSnapshotBitmap !== bitmap) return@launch
                 progress.visibility = View.GONE
                 if (recognizedBlocks.isNotEmpty()) {
                     val sep = ModelConfig.ocrSeparator(context)
@@ -773,25 +810,37 @@ class OcrOverlayController(
                     tvStatus.text = context.getString(R.string.ocr_overlay_recognize_failed_retry)
                 }
             } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
                 Log.e(TAG, "OCR recognition error: ${e.message}", e)
+                if (!isSnapshotActive || currentSnapshotBitmap !== bitmap) return@launch
                 progress.visibility = View.GONE
                 tvStatus.text = context.getString(R.string.ocr_overlay_recognize_error, e.javaClass.simpleName, e.localizedMessage ?: e.message ?: context.getString(R.string.common_unknown_error))
+            } finally {
+                recognizeJob = null
             }
         }
     }
 
-    fun dismissSnapshot(hideX: Boolean = true) {
+    fun dismissSnapshot(hideX: Boolean = true, immediate: Boolean = false): View? {
+        detectJob?.cancel()
+        detectJob = null
+        recognizeJob?.cancel()
+        recognizeJob = null
         snapshotBackCleanup?.invoke()
         snapshotBackCleanup = null
-        val ocrView = ocrSnapshotView ?: return
-        if (!isSnapshotActive) return
+        val ocrView = ocrSnapshotView ?: return null
+        if (!isSnapshotActive) return null
         isSnapshotActive = false
+        ocrSnapshotView = null
+
+        ocrView.animate().cancel()
+        ocrView.clearFocus()
+        ocrView.isFocusable = false
+        ocrView.isFocusableInTouchMode = false
 
         // 立即釋放焦點與觸控，避免淡出動畫期間擋住底下應用的焦點欄位
         ocrSnapshotLayoutParams?.let { lp ->
-            lp.flags = lp.flags or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            lp.flags = releaseOverlayFocusFlags(lp.flags)
             if (windowManager.isViewAdded(ocrView)) {
                 runCatching { windowManager.updateViewLayout(ocrView, lp) }
             }
@@ -803,47 +852,60 @@ class OcrOverlayController(
 
         val ivSnapshot = ocrView.findViewById<ImageView>(R.id.iv_ocr_snapshot)
         ivSnapshot?.setImageBitmap(null)
-        currentSnapshotBitmap?.let {
-            if (!it.isRecycled) {
-                it.recycle()
-            }
-        }
         currentSnapshotBitmap = null
 
-        ocrView.animate()
-            .alpha(0f)
-            .setDuration(160)
-            .withEndAction {
-                if (windowManager.isViewAdded(ocrView)) {
-                    try {
-                        windowManager.removeView(ocrView)
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to remove ocrSnapshotView", e)
-                    }
+        if (immediate) {
+            if (windowManager.isViewAdded(ocrView)) {
+                try {
+                    windowManager.removeView(ocrView)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to remove ocrSnapshotView immediately", e)
                 }
-                ocrSnapshotView = null
-                listener.onSnapshotDismissed(hideX)
             }
-            .start()
+            listener.onSnapshotDismissed(hideX)
+        } else {
+            ocrView.animate()
+                .alpha(0f)
+                .setDuration(160)
+                .withEndAction {
+                    if (windowManager.isViewAdded(ocrView)) {
+                        try {
+                            windowManager.removeView(ocrView)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Failed to remove ocrSnapshotView", e)
+                        }
+                    }
+                    listener.onSnapshotDismissed(hideX)
+                }
+                .start()
+        }
+        return ocrView
     }
 
     fun destroy() {
+        detectJob?.cancel()
+        detectJob = null
+        recognizeJob?.cancel()
+        recognizeJob = null
         try {
             cameraProvider?.unbindAll()
             camera = null
+            previewUseCase = null
         } catch (e: Exception) {
             Log.w(TAG, "Failed to unbind camera in destroy", e)
         }
         cameraExecutor?.shutdown()
         cameraExecutor = null
 
-        try {
-            ppOcrEngine.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to release ppOcrEngine in destroy", e)
+        ppOcrEngine?.let { eng ->
+            ppOcrEngine = null
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching { eng.releaseAsync() }
+                    .onFailure { Log.w(TAG, "Failed to release ppOcrEngine in destroy", it) }
+            }
         }
 
-        dismissSnapshot(hideX = false)
+        dismissSnapshot(hideX = false, immediate = true)
 
         val ocr = ocrWindowView
         if (ocr != null && windowManager.isViewAdded(ocr)) {
@@ -887,11 +949,15 @@ class OcrOverlayController(
 
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
+            if (!isModeActive || ocrWindowView?.findViewById<PreviewView>(R.id.ocr_view_finder) !== viewFinder) {
+                return@addListener
+            }
             try {
                 cameraProvider = cameraProviderFuture.get()
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(viewFinder.surfaceProvider)
                 }
+                previewUseCase = preview
 
                 val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
                 cameraProvider?.unbindAll()
@@ -902,6 +968,7 @@ class OcrOverlayController(
                 )
                 val savedZoom = ModelConfig.getCameraZoom(context, MODE_OCR)
                 camera?.cameraControl?.setLinearZoom(savedZoom)
+                if (isFlashOn) camera?.cameraControl?.enableTorch(true)
                 val sliderZoom = ocrWindowView?.findViewById<SeekBar>(R.id.slider_ocr_zoom)
                 if (sliderZoom != null) {
                     setupPinchToZoom(viewFinder, sliderZoom)

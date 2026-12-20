@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -59,7 +60,7 @@ class ModelDownloadService : Service() {
             }
             ACTION_START -> {
                 val engine = intent.getStringExtra(EXTRA_ENGINE) ?: return START_NOT_STICKY
-                if (job?.isActive == true) return START_NOT_STICKY
+                if (job != null && !job!!.isCompleted) return START_NOT_STICKY
                 startDownload(engine)
                 return START_NOT_STICKY
             }
@@ -79,10 +80,13 @@ class ModelDownloadService : Service() {
         acquireWakeLock()
 
         job = scope.launch {
+            val currentJob = coroutineContext[Job]
             val result = downloader.download(target) { progress ->
+                if (!isActive || job !== currentJob) return@download
                 ModelDownloadState.update(engine, progress)
                 notificationManager.notify(NOTIF_ID, buildNotification("$engineLabel：${progress.label(this@ModelDownloadService)}", progress.percent))
             }
+            if (!isActive || job !== currentJob) return@launch
             // a freshly downloaded speech model goes into its slot when that slot is empty
             if (result.isSuccess) AsrCatalog.byId(engine)?.let { ModelConfig.useIfSlotEmpty(this@ModelDownloadService, it) }
             if (result.isSuccess) TtsCatalog.byId(engine)?.let { ModelConfig.useTtsModelIfNoneChosen(this@ModelDownloadService, it) }

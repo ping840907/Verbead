@@ -183,7 +183,7 @@ object ModelConfig {
     /** Turning it off keeps one model: the final one if there is one, else the live one. */
     fun setDualModelEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREF_ASR_MODELS, Context.MODE_PRIVATE).edit().putBoolean(KEY_DUAL_MODELS, enabled).apply()
-        if (!enabled && selectedAsrModel(context, AsrMode.FINAL) != null) setAsrModel(context, AsrMode.LIVE, null)
+        if (!enabled && readyAsrModel(context, AsrMode.FINAL) != null) setAsrModel(context, AsrMode.LIVE, null)
     }
 
     /** Puts a model to use: next to the other slot when the live-text option is on, else in place of it. */
@@ -523,12 +523,10 @@ object ModelConfig {
         val files = dir.listFiles() ?: return
         for (file in files) {
             val name = file.name.lowercase()
-            val isMatch = if (target == OCR_MODEL_TINY) {
-                name.contains("tiny") && (name.endsWith(".tflite") || name.endsWith(".onnx") || name.endsWith(".txt") || name.endsWith(".yml") || name.endsWith(".part"))
-            } else if (target == OCR_MODEL_SMALL) {
-                name.contains("small") && (name.endsWith(".tflite") || name.endsWith(".onnx") || name.endsWith(".txt") || name.endsWith(".yml") || name.endsWith(".part"))
-            } else {
-                name.startsWith("${target}_")
+            val isMatch = when (target) {
+                OCR_MODEL_TINY -> name.startsWith("pp_ocrv6_tiny_")
+                OCR_MODEL_SMALL -> name.startsWith("pp_ocrv6_small_")
+                else -> name.startsWith("${target}_")
             }
             if (isMatch) {
                 try {

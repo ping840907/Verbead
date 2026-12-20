@@ -74,7 +74,7 @@
             android:minWidth="44dp"
             android:gravity="center"
             android:contentDescription="@string/tts_speed_desc"
-            android:text="1.0x"
+            android:text="@string/tts_speed_default"
             android:textColor="#EEFFFFFF"
             android:textSize="13sp"
             android:textStyle="bold"

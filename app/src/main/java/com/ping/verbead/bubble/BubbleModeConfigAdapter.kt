@@ -77,25 +77,26 @@ class BubbleModeConfigAdapter(
         holder.switchEnabled.setOnCheckedChangeListener(null)
         holder.switchEnabled.isChecked = isEnabled
 
+        var checkedListener: ((View, Boolean) -> Unit)? = null
         val toggleAction = { targetEnabled: Boolean ->
             val updated = ModelConfig.setBubbleModeEnabled(context, mode, targetEnabled)
             if (!updated) {
+                holder.switchEnabled.setOnCheckedChangeListener(null)
                 holder.switchEnabled.isChecked = true
+                holder.switchEnabled.setOnCheckedChangeListener(checkedListener)
                 onLastModeProtected()
             } else {
                 notifyItemRangeChanged(0, modeOrder.size)
                 onConfigChanged()
             }
         }
+        checkedListener = { _, isChecked -> toggleAction(isChecked) }
 
-        holder.switchEnabled.setOnClickListener {
-            toggleAction(holder.switchEnabled.isChecked)
-        }
+        holder.switchEnabled.setOnClickListener(null)
+        holder.switchEnabled.setOnCheckedChangeListener(checkedListener)
 
         holder.layoutRoot.setOnClickListener {
-            val next = !holder.switchEnabled.isChecked
-            holder.switchEnabled.isChecked = next
-            toggleAction(next)
+            holder.switchEnabled.toggle()
         }
 
         holder.ivDragHandle.setOnTouchListener { _, event ->

@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import com.ping.verbead.engine.ModelConfig
+import com.ping.verbead.util.InputFocusPolicy
 import com.ping.verbead.util.ToastUtil
 import com.ping.verbead.util.TextInsertion
 
@@ -83,7 +84,21 @@ class VoiceAccessibilityService : AccessibilityService() {
         private set
     private var lastInjectedText: String? = null
     private var lastInjectedCursorPos: Int = -1
+    private val screenshotExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val releaseGuardRunnable = Runnable { isAutomatedActionInProgress = false }
+
+    private enum class ImeInputOutcome { COMMITTED, PASSWORD_BLOCKED, UNAVAILABLE }
+
+    private class PendingInputWaiter(
+        val overlayStillFocused: () -> Boolean,
+        val imeGraceMs: Long,
+        val timeoutMs: Long,
+        val startedAtMs: Long,
+        val onReady: () -> Unit,
+        var pollRunnable: Runnable? = null
+    )
+
+    private var pendingInputWaiter: PendingInputWaiter? = null
 
     /** 自動操作結束後延遲解除「忽略自身事件」旗標；重複呼叫會重新計時，避免較早的計時器提前解除。 */
     private fun releaseAutomationGuardLater() {
@@ -94,6 +109,12 @@ class VoiceAccessibilityService : AccessibilityService() {
     fun hasValidSnapshot(): Boolean {
         val snap = lastSnapshot ?: return false
         return (System.currentTimeMillis() - snap.capturedAtMs) < 15_000
+    }
+
+    fun clearLastSnapshot() {
+        lastSnapshot = null
+        lastInjectedText = null
+        lastInjectedCursorPos = -1
     }
 
     /**
@@ -109,7 +130,7 @@ class VoiceAccessibilityService : AccessibilityService() {
         try {
             takeScreenshot(
                 android.view.Display.DEFAULT_DISPLAY,
-                java.util.concurrent.Executors.newSingleThreadExecutor(),
+                screenshotExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(result: ScreenshotResult) {
                         var bmp: android.graphics.Bitmap? = null
@@ -260,12 +281,12 @@ class VoiceAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         mainHandler.removeCallbacks(keyboardCheckRunnable)
+        cancelPendingInputWaiter()
         if (BuildConfig.DEBUG) {
             runCatching { unregisterReceiver(testReceiver) }
         }
-        lastSnapshot = null
-        lastInjectedText = null
-        lastInjectedCursorPos = -1
+        clearLastSnapshot()
+        screenshotExecutor.shutdown()
         Log.i(TAG, "VoiceAccessibilityService disconnected")
         return super.onUnbind(intent)
     }
@@ -283,6 +304,14 @@ class VoiceAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 // Coalesce / debounce rapid window change bursts (30ms) to avoid IPC congestion
                 scheduleKeyboardCheck(30)
+                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                    currentInputState == true &&
+                    findLiveFocusedEditableNode() == null &&
+                    !hasUsableImeConnection()
+                ) {
+                    notifyInputState(false)
+                }
+                checkPendingInputWaiter()
             }
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
@@ -291,6 +320,11 @@ class VoiceAccessibilityService : AccessibilityService() {
                 if (source != null && isEditableNode(source)) {
                     lastFocusedNode = source
                     notifyInputState(true)
+                } else if (event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED && currentInputState == true) {
+                    notifyInputState(false)
+                }
+                if (event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+                    checkPendingInputWaiter()
                 }
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
@@ -376,6 +410,7 @@ class VoiceAccessibilityService : AccessibilityService() {
 
         val appWindows = runCatching { windows }.getOrNull().orEmpty()
             .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            .sortedByDescending { it.isFocused }
         for (window in appWindows) {
             val root = window.root ?: continue
             root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { isEditableNode(it) }?.let { return it }
@@ -383,8 +418,23 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
 
         lastFocusedNode?.let { last ->
-            runCatching { last.refresh() }
-            if (isEditableNode(last)) return last
+            val refreshed = runCatching { last.refresh() }.getOrDefault(false)
+            if (refreshed && isEditableNode(last) && last.isFocused && last.isVisibleToUser) return last
+        }
+        return null
+    }
+
+    /** Returns only a currently focused editable node (never falls back to lastFocusedNode). */
+    private fun findLiveFocusedEditableNode(): AccessibilityNodeInfo? {
+        runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+            ?.takeIf { isEditableNode(it) }?.let { return it }
+
+        val focusedAppWindows = runCatching { windows }.getOrNull().orEmpty()
+            .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused }
+        for (window in focusedAppWindows) {
+            val root = window.root ?: continue
+            root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { isEditableNode(it) }?.let { return it }
+            searchFocusedEditable(root)?.let { return it }
         }
         return null
     }
@@ -407,7 +457,13 @@ class VoiceAccessibilityService : AccessibilityService() {
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.TIRAMISU)
     override fun onCreateInputMethod(): android.accessibilityservice.InputMethod =
-        android.accessibilityservice.InputMethod(this)
+        object : android.accessibilityservice.InputMethod(this) {
+            override fun onStartInput(attribute: android.view.inputmethod.EditorInfo, restarting: Boolean) {
+                super.onStartInput(attribute, restarting)
+                Log.d(TAG, "IME onStartInput: pkg=${attribute.packageName}, inputType=${attribute.inputType}, restarting=$restarting")
+                checkPendingInputWaiter()
+            }
+        }
 
     private fun imeConnection(): android.accessibilityservice.InputMethod.AccessibilityInputConnection? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
@@ -415,6 +471,86 @@ class VoiceAccessibilityService : AccessibilityService() {
             val im = inputMethod
             if (im == null || !im.currentInputStarted) null else im.currentInputConnection
         }.getOrNull()
+    }
+
+    private fun hasUsableImeConnection(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        if (imeConnection() == null) return false
+        val info = runCatching { inputMethod?.currentInputEditorInfo }.getOrNull() ?: return true
+        return InputFocusPolicy.isUsableImeEditorInfo(
+            editorPackageName = info.packageName,
+            inputType = info.inputType,
+            ownPackageName = packageName,
+            isPassword = isPasswordInputType(info.inputType)
+        )
+    }
+
+    fun awaitInputTargetReady(
+        overlayStillFocused: () -> Boolean,
+        imeGraceMs: Long = 280L,
+        timeoutMs: Long = 600L,
+        onReady: () -> Unit
+    ): () -> Unit {
+        cancelPendingInputWaiter()
+        val waiter = PendingInputWaiter(
+            overlayStillFocused = overlayStillFocused,
+            imeGraceMs = imeGraceMs,
+            timeoutMs = timeoutMs,
+            startedAtMs = android.os.SystemClock.uptimeMillis(),
+            onReady = onReady
+        )
+        val poll = object : Runnable {
+            override fun run() {
+                if (pendingInputWaiter !== waiter) return
+                checkPendingInputWaiter()
+                if (pendingInputWaiter === waiter) {
+                    mainHandler.postDelayed(this, 35L)
+                }
+            }
+        }
+        waiter.pollRunnable = poll
+        pendingInputWaiter = waiter
+        mainHandler.postDelayed(poll, 35L)
+        return {
+            if (pendingInputWaiter === waiter) {
+                cancelPendingInputWaiter()
+            }
+        }
+    }
+
+    fun cancelPendingInputWaiter() {
+        val waiter = pendingInputWaiter ?: return
+        pendingInputWaiter = null
+        waiter.pollRunnable?.let { mainHandler.removeCallbacks(it) }
+        waiter.pollRunnable = null
+    }
+
+    private fun checkPendingInputWaiter() {
+        val waiter = pendingInputWaiter ?: return
+        val elapsedMs = (android.os.SystemClock.uptimeMillis() - waiter.startedAtMs).coerceAtLeast(0L)
+        val overlayFocused = runCatching { waiter.overlayStillFocused() }.getOrDefault(false)
+        val preferIme = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !ModelConfig.isPasteModeEnabled(this)
+        val hasUsableIme = if (preferIme && !overlayFocused) hasUsableImeConnection() else false
+        val hasLiveNode = if (!overlayFocused && !hasUsableIme) findLiveFocusedEditableNode() != null else false
+
+        val decision = InputFocusPolicy.evaluateReadiness(
+            overlayStillFocused = overlayFocused,
+            preferIme = preferIme,
+            hasUsableIme = hasUsableIme,
+            hasLiveFocusedEditableNode = hasLiveNode,
+            elapsedMs = elapsedMs,
+            imeGraceMs = waiter.imeGraceMs,
+            timeoutMs = waiter.timeoutMs
+        )
+        if (decision != InputFocusPolicy.Decision.WAIT) {
+            Log.i(
+                TAG,
+                "awaitInputTargetReady: decision=$decision elapsed=${elapsedMs}ms " +
+                    "overlayFocused=$overlayFocused preferIme=$preferIme hasUsableIme=$hasUsableIme hasLiveNode=$hasLiveNode"
+            )
+            cancelPendingInputWaiter()
+            waiter.onReady()
+        }
     }
 
     private fun isPasswordInputType(inputType: Int): Boolean {
@@ -431,45 +567,67 @@ class VoiceAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** 以 IME 通道插入文字；通道不可用或為密碼欄位時回傳 false，由呼叫端退回其他方式。 */
-    private fun tryInputViaIme(text: String, createSnapshot: Boolean): Boolean {
-        val ic = imeConnection() ?: return false
+    /** Attempts insertion via the Android 13+ accessibility IME channel. */
+    private fun tryInputViaIme(text: String, createSnapshot: Boolean): ImeInputOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return ImeInputOutcome.UNAVAILABLE
+        val ic = imeConnection() ?: return ImeInputOutcome.UNAVAILABLE
         val info = runCatching { inputMethod?.currentInputEditorInfo }.getOrNull()
-        if (info != null && isPasswordInputType(info.inputType)) return false
+        if (info != null && isPasswordInputType(info.inputType)) {
+            Log.w(TAG, "tryInputViaIme: rejecting password EditorInfo")
+            return ImeInputOutcome.PASSWORD_BLOCKED
+        }
+        if (info != null && !InputFocusPolicy.isUsableImeEditorInfo(
+                editorPackageName = info.packageName,
+                inputType = info.inputType,
+                ownPackageName = packageName,
+                isPassword = false
+            )
+        ) {
+            Log.d(TAG, "tryInputViaIme: rejecting unusable EditorInfo pkg=${info.packageName}, inputType=${info.inputType}")
+            return ImeInputOutcome.UNAVAILABLE
+        }
 
         val target = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
-        if (target?.isPassword == true) return false
+        if (target?.isPassword == true) {
+            Log.w(TAG, "tryInputViaIme: rejecting password AccessibilityNodeInfo")
+            return ImeInputOutcome.PASSWORD_BLOCKED
+        }
+
+        val showingHint = target != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
+        val candidateSnapshot = if (createSnapshot) {
+            EditorSnapshot(
+                node = target,
+                originalText = if (showingHint) "" else (target?.text?.toString() ?: ""),
+                selectionStart = target?.textSelectionStart ?: -1,
+                selectionEnd = target?.textSelectionEnd ?: -1,
+                viaIme = true,
+                injectedText = text
+            )
+        } else null
 
         isAutomatedActionInProgress = true
         try {
-            if (createSnapshot) {
-                // 不做選取探測（避免干擾游標），僅採用系統明確標示的提示文字旗標
-                val showingHint = target != null &&
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
-                lastSnapshot = EditorSnapshot(
-                    node = target,
-                    originalText = if (showingHint) "" else (target?.text?.toString() ?: ""),
-                    selectionStart = target?.textSelectionStart ?: -1,
-                    selectionEnd = target?.textSelectionEnd ?: -1,
-                    viaIme = true,
-                    injectedText = text
-                )
+            ic.commitText(text, 1, null)
+            if (candidateSnapshot != null) {
+                lastSnapshot = candidateSnapshot
                 lastInjectedText = text
                 lastInjectedCursorPos = -1
             }
-            ic.commitText(text, 1, null)
             Log.i(TAG, "inputText: committed ${text.length} chars via accessibility IME channel")
-            return true
+            return ImeInputOutcome.COMMITTED
         } catch (e: Exception) {
             Log.w(TAG, "IME commitText failed: ${e.message}")
-            return false
+            if (createSnapshot) clearLastSnapshot()
+            return ImeInputOutcome.UNAVAILABLE
         } finally {
             releaseAutomationGuardLater()
         }
     }
 
-    /** IME 插入的精確反操作：刪掉剛插入的字元，若當時取代了選取文字則補回。 */
+    /** Exact inverse of an IME insert: deletes the inserted chars and restores any replaced selection. */
     private fun undoViaIme(snapshot: EditorSnapshot): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         if (snapshot.injectedText.isEmpty()) return false
         val ic = imeConnection() ?: return false
         return runCatching {
@@ -492,9 +650,18 @@ class VoiceAccessibilityService : AccessibilityService() {
     fun inputText(text: String, createSnapshot: Boolean = true): Boolean {
         if (text.isEmpty()) return false
 
-        // 直接填入模式：優先走 IME 通道（Keep、Docs 等無法可靠使用 SET_TEXT 的應用）
-        if (!ModelConfig.isPasteModeEnabled(this) && tryInputViaIme(text, createSnapshot)) {
-            return true
+        // Direct insert mode: prefer the accessibility IME channel (Keep, Docs, etc.)
+        if (!ModelConfig.isPasteModeEnabled(this)) {
+            when (tryInputViaIme(text, createSnapshot)) {
+                ImeInputOutcome.COMMITTED -> return true
+                ImeInputOutcome.PASSWORD_BLOCKED -> {
+                    mainHandler.post {
+                        ToastUtil.show(this, R.string.toast_password_not_supported)
+                    }
+                    return false
+                }
+                ImeInputOutcome.UNAVAILABLE -> Unit
+            }
         }
 
         val target = findActiveEditableNode()
@@ -529,20 +696,17 @@ class VoiceAccessibilityService : AccessibilityService() {
             if (isPasteMode) {
                 // ── 模式 2: 剪貼簿貼上 (Text Paste) ──
                 // 直接透過剪貼簿貼上（僅 Android 13 以下使用；13 以上一律走 IME 通道）
-                if (createSnapshot) {
+                // Snapshot captured before ACTION_PASTE, committed only if paste succeeds.
+                val candidateSnapshot = if (createSnapshot) {
                     val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
                     val initialText = if (showingHint) "" else (target.text?.toString() ?: "")
-                    val rawSelStart = target.textSelectionStart
-                    val rawSelEnd = target.textSelectionEnd
-                    lastSnapshot = EditorSnapshot(
+                    EditorSnapshot(
                         node = target,
                         originalText = initialText,
-                        selectionStart = rawSelStart,
-                        selectionEnd = rawSelEnd
+                        selectionStart = target.textSelectionStart,
+                        selectionEnd = target.textSelectionEnd
                     )
-                    lastInjectedText = text
-                    lastInjectedCursorPos = -1
-                }
+                } else null
 
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 val clip = ClipData.newPlainText("text", text).apply {
@@ -558,7 +722,14 @@ class VoiceAccessibilityService : AccessibilityService() {
                     target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                 }.getOrDefault(false)
                 Log.i(TAG, "Paste mode ACTION_PASTE result: $pasted")
-                if (!pasted) {
+                if (pasted) {
+                    if (candidateSnapshot != null) {
+                        lastSnapshot = candidateSnapshot
+                        lastInjectedText = text
+                        lastInjectedCursorPos = -1
+                    }
+                } else {
+                    if (createSnapshot) clearLastSnapshot()
                     mainHandler.post {
                         ToastUtil.show(this, R.string.toast_fallback_clipboard)
                     }
@@ -581,17 +752,14 @@ class VoiceAccessibilityService : AccessibilityService() {
                 isHint = isHint
             )
 
-            if (createSnapshot) {
-                // §6.1 快照捕捉時機點：在執行輸入動作前捕捉
-                lastSnapshot = EditorSnapshot(
+            val candidateSnapshot = if (createSnapshot) {
+                EditorSnapshot(
                     node = target,
                     originalText = if (isHint) "" else initialText,
                     selectionStart = insertion.normalizedSelStart,
                     selectionEnd = insertion.normalizedSelEnd
                 )
-                lastInjectedText = insertion.text
-                lastInjectedCursorPos = insertion.cursorPosition
-            }
+            } else null
 
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, insertion.text)
@@ -603,6 +771,11 @@ class VoiceAccessibilityService : AccessibilityService() {
             Log.i(TAG, "ACTION_SET_TEXT result: $setSuccess")
 
             if (setSuccess) {
+                if (candidateSnapshot != null) {
+                    lastSnapshot = candidateSnapshot
+                    lastInjectedText = insertion.text
+                    lastInjectedCursorPos = insertion.cursorPosition
+                }
                 // 送出 ACTION_SET_TEXT 後，以 ACTION_SET_SELECTION 將游標移到計算出的新位置
                 val selArgs = Bundle().apply {
                     putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, insertion.cursorPosition)
@@ -612,6 +785,7 @@ class VoiceAccessibilityService : AccessibilityService() {
                 return true
             }
 
+            if (createSnapshot) clearLastSnapshot()
             // SET_TEXT 失敗：直接填入模式絕不寫入剪貼簿（只有「剪貼簿貼上」模式才會動用剪貼簿）。
             // 回傳 false，由呼叫端決定是否放進待填文字清單。
             Log.w(TAG, "ACTION_SET_TEXT failed; not touching the clipboard outside clipboard-paste mode")
@@ -640,9 +814,15 @@ class VoiceAccessibilityService : AccessibilityService() {
 
         isAutomatedActionInProgress = true
         try {
-            if (snapshot.viaIme && undoViaIme(snapshot)) {
-                Log.i(TAG, "restoreLastSnapshot: undone via accessibility IME channel")
-                return true
+            if (snapshot.viaIme) {
+                if (undoViaIme(snapshot)) {
+                    Log.i(TAG, "restoreLastSnapshot: undone via accessibility IME channel")
+                    return true
+                }
+                if (snapshot.node == null) {
+                    Log.w(TAG, "restoreLastSnapshot: IME undo failed and snapshot has no node")
+                    return false
+                }
             }
             return restoreViaSetText(snapshot)
         } finally {
@@ -686,14 +866,22 @@ class VoiceAccessibilityService : AccessibilityService() {
         if (target == null || target.isMultiLine) {
             // 多行欄位／自繪編輯器：送出真正的 Enter 按鍵事件，與實體鍵盤行為一致
             val ic = imeConnection()
-            if (ic != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && ic != null) {
                 val ok = runCatching {
                     val now = android.os.SystemClock.uptimeMillis()
                     ic.sendKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_ENTER, 0))
                     ic.sendKeyEvent(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_ENTER, 0))
                     true
                 }.getOrDefault(false)
-                if (ok) return true
+                if (ok) {
+                    lastSnapshot?.let { snap ->
+                        if (snap.viaIme && System.currentTimeMillis() - snap.capturedAtMs <= 500L) {
+                            lastSnapshot = snap.copy(injectedText = snap.injectedText + "\n")
+                            lastInjectedText = lastSnapshot?.injectedText
+                        }
+                    }
+                    return true
+                }
             }
         }
         if (target == null) return false

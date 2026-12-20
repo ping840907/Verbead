@@ -118,6 +118,8 @@ class AudioRecorder(private val context: Context? = null) {
 
     @Volatile private var shouldStop = false
 
+    fun resetStopFlag() { shouldStop = false }
+
     @SuppressLint("MissingPermission")
     suspend fun recordUntilSilence(
         maxSeconds:            Float = ModelConfig.MAX_RECORD_SECONDS,
@@ -128,8 +130,6 @@ class AudioRecorder(private val context: Context? = null) {
         speechThreshold:       Float = ModelConfig.VAD_SPEECH_THRESHOLD,
         onRmsUpdate: ((Float) -> Unit)? = null,
     ): Recording = withContext(Dispatchers.IO) {
-
-        shouldStop = false
 
         // 1. 先準備音訊路由（設定 MODE_IN_COMMUNICATION 並等待 CommunicationDevice / Bluetooth SCO 連線穩定）
         val routingManager = context?.let { AudioRoutingManager.getInstance(it) }
@@ -198,7 +198,12 @@ class AudioRecorder(private val context: Context? = null) {
             recorder.startRecording()
             while (coroutineContext.isActive && !shouldStop) {
                 val read = recorder.read(chunkBuffer, 0, CHUNK_FRAMES)
-                if (read <= 0) continue
+                if (read < 0) {
+                    Log.e(TAG, "AudioRecord.read error: $read")
+                    stopReason = StopReason.ERROR
+                    break
+                }
+                if (read == 0) continue
 
                 // 首次讀取到樣本後記錄確認硬體實際錄音路由與 mSBC 16kHz 狀態
                 if (!routeLogged) {
@@ -299,8 +304,6 @@ class AudioRecorder(private val context: Context? = null) {
         onRmsUpdate:      ((Float) -> Unit)? = null,
     ): StopReason = withContext(Dispatchers.IO) {
 
-        shouldStop = false
-
         // 1. 先準備音訊路由（設定 MODE_IN_COMMUNICATION 並等待 CommunicationDevice / Bluetooth SCO 連線穩定）
         val routingManager = context?.let { AudioRoutingManager.getInstance(it) }
         val routingSession = routingManager?.prepareForRecording()
@@ -367,7 +370,12 @@ class AudioRecorder(private val context: Context? = null) {
             recorder.startRecording()
             while (coroutineContext.isActive && !shouldStop) {
                 val read = recorder.read(chunkBuffer, 0, CHUNK_FRAMES)
-                if (read <= 0) continue
+                if (read < 0) {
+                    Log.e(TAG, "AudioRecord.read error: $read")
+                    stopReason = StopReason.ERROR
+                    break
+                }
+                if (read == 0) continue
 
                 // 首次讀取到樣本後記錄確認硬體實際錄音路由與 mSBC 16kHz 狀態
                 if (!routeLogged) {

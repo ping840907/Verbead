@@ -53,6 +53,7 @@ class SherpaTtsEngine(
     private val playPool = Executors.newSingleThreadExecutor(named("sherpa-play"))
 
     @Volatile private var tts: OfflineTts? = null
+    @Volatile private var cachedSampleRate = 0
     @Volatile private var closed = false
     @Volatile private var track: AudioTrack? = null
     private var callback: TtsEngine.Callback? = null
@@ -74,9 +75,11 @@ class SherpaTtsEngine(
     private val items = LinkedBlockingQueue<Item>()
     private val pending = ConcurrentLinkedQueue<Pending>()
 
+    private class CacheEntry(val epoch: Int, val future: Future<FloatArray?>)
+
     /** The last few synthesized sentences by what they say; main thread only. */
-    private val cache = object : LinkedHashMap<Key, Future<FloatArray?>>(8, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Future<FloatArray?>>?): Boolean = size > CACHE_SIZE
+    private val cache = object : LinkedHashMap<Key, CacheEntry>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, CacheEntry>?): Boolean = size > CACHE_SIZE
     }
 
     // play thread only
@@ -102,6 +105,7 @@ class SherpaTtsEngine(
                 return@execute
             }
             tts = loaded
+            cachedSampleRate = loaded?.sampleRate() ?: 0
             if (loaded != null) playPool.execute { playLoop() }
             main.post { if (!closed) onReady(loaded != null) }
         }
@@ -193,14 +197,16 @@ class SherpaTtsEngine(
      * was cut short, or failed, is not reused.
      */
     private fun obtain(key: Key, cancelOthers: Boolean): Future<FloatArray?> {
+        val currentEpoch = epoch.get()
         cache[key]?.let { hit ->
-            val spoiled = hit.isDone && runCatching { hit.get() }.getOrNull() == null
-            if (!spoiled) return hit
+            val spoiled = (hit.future.isDone && runCatching { hit.future.get() }.getOrNull() == null) ||
+                (!hit.future.isDone && hit.epoch != currentEpoch)
+            if (!spoiled) return hit.future
             cache.remove(key)
         }
-        val e = if (cancelOthers) epoch.incrementAndGet() else epoch.get()
+        val e = if (cancelOthers) epoch.incrementAndGet() else currentEpoch
         val f = submit(key, e)
-        cache[key] = f
+        cache[key] = CacheEntry(e, f)
         return f
     }
 
@@ -220,7 +226,7 @@ class SherpaTtsEngine(
         return try {
             val audio = engine.generateWithCallback(key.text, sid = key.sid, speed = key.rate, callback = keepGoing)
             if (closed || epoch.get() != myEpoch) null
-            else SpeechAudio.shape(audio.samples, engine.sampleRate(), SpeechAudio.pauseMs(key.text, key.pause))
+            else SpeechAudio.shape(audio.samples, cachedSampleRate, SpeechAudio.pauseMs(key.text, key.pause))
         } catch (t: Throwable) {
             Log.e(TAG, "synthesis failed", t)
             null
@@ -234,8 +240,15 @@ class SherpaTtsEngine(
             while (!closed) {
                 val item = items.poll(100, TimeUnit.MILLISECONDS) ?: continue
                 if (item.gen != playGen.get()) continue
-                val samples = awaitSamples(item) ?: continue
-                write(item, samples)
+                try {
+                    val samples = awaitSamples(item) ?: continue
+                    write(item, samples)
+                } catch (e: InterruptedException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Log.e(TAG, "playback failed for id=${item.id}", t)
+                    fail(item)
+                }
             }
         } catch (e: InterruptedException) {
             // shutdown
@@ -266,7 +279,8 @@ class SherpaTtsEngine(
 
     /** Writes [item]'s audio into the track right behind what is already there. */
     private fun write(item: Item, samples: FloatArray) {
-        val rate = tts?.sampleRate() ?: return
+        val rate = cachedSampleRate
+        if (rate <= 0 || closed) return
         var at = track
         if (at == null || trackGen != item.gen) {
             at?.let { runCatching { it.pause(); it.flush(); it.release() } }

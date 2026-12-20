@@ -1,5 +1,6 @@
 package com.ping.verbead.settings
 
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -49,6 +50,7 @@ class BubbleSettingsActivity : AppCompatActivity() {
 
     private lateinit var rvBubbleModes: RecyclerView
     private lateinit var tvBubbleModesSummary: TextView
+    private lateinit var btnResetBubbleModes: MaterialButton
 
     private lateinit var layoutPasteModeToggle: View
     private lateinit var dividerPasteMode: View
@@ -142,6 +144,7 @@ class BubbleSettingsActivity : AppCompatActivity() {
 
         rvBubbleModes = findViewById(R.id.rv_bubble_modes)
         tvBubbleModesSummary = findViewById(R.id.tv_bubble_modes_summary)
+        btnResetBubbleModes = findViewById(R.id.btn_reset_bubble_modes)
 
         layoutPasteModeToggle = findViewById(R.id.layout_paste_mode_toggle)
         dividerPasteMode = findViewById(R.id.divider_paste_mode)
@@ -225,9 +228,11 @@ class BubbleSettingsActivity : AppCompatActivity() {
         sbMultiBubbleCount.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    val count = progress + 2
-                    ModelConfig.setMultiBubbleCount(this@BubbleSettingsActivity, count)
-                    tvMultiBubbleCountValue.text = getString(R.string.settings_bubble_count_value, count)
+                    val requested = progress + 2
+                    ModelConfig.setMultiBubbleCount(this@BubbleSettingsActivity, requested)
+                    val actual = ModelConfig.getMultiBubbleCount(this@BubbleSettingsActivity)
+                    seekBar?.progress = (actual - 2).coerceIn(0, 2)
+                    tvMultiBubbleCountValue.text = getString(R.string.settings_bubble_count_value, actual)
                     HapticUtil.tick(this@BubbleSettingsActivity)
                     FloatingBubbleService.instance?.updateMultiBubbleMode()
                 }
@@ -235,6 +240,19 @@ class BubbleSettingsActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
+
+        btnResetBubbleModes.setOnClickListener {
+            HapticUtil.click(this)
+            getSharedPreferences(ModelConfig.PREF_BUBBLE_SETTINGS, MODE_PRIVATE)
+                .edit()
+                .remove(ModelConfig.KEY_BUBBLE_MODE_ORDER)
+                .remove(ModelConfig.KEY_BUBBLE_DISABLED_MODES)
+                .apply()
+            bubbleModeConfigAdapter?.reloadFromConfig()
+            updateMultiBubbleUI()
+            FloatingBubbleService.instance?.updateBubbleModesConfig()
+            FloatingBubbleService.instance?.updateMultiBubbleMode()
+        }
 
         // Paste mode
         layoutPasteModeToggle.setOnClickListener {
@@ -429,11 +447,14 @@ class BubbleSettingsActivity : AppCompatActivity() {
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
-        val expected = "${packageName}/${VoiceAccessibilityService::class.java.canonicalName}"
+        if (VoiceAccessibilityService.isServiceRunning()) return true
+        val expected = ComponentName(this, VoiceAccessibilityService::class.java)
         val enabledServices = Settings.Secure.getString(
             contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ) ?: return false
-        return enabledServices.split(":").any { it.equals(expected, ignoreCase = true) }
+        return enabledServices.split(":").any { entry ->
+            ComponentName.unflattenFromString(entry) == expected
+        }
     }
 }

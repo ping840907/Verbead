@@ -130,4 +130,19 @@ class ModelConfigOcrTest {
             assertFalse("$name should be deleted", File(dir, name).exists())
         }
     }
+
+    @Test
+    fun testDeleteOcrFilesFromDirPreservesUnrelatedFiles() {
+        val dir = tempFolder.newFolder("ocr_preserve_test")
+        val tinyNotes = File(dir, "my_tiny_notes.txt").apply { writeText("keep") }
+        val smallBackup = File(dir, "small_backup.txt").apply { writeText("keep") }
+        writeModel(dir, ModelConfig.OCR_MODEL_TINY)
+        writeModel(dir, ModelConfig.OCR_MODEL_SMALL)
+
+        ModelConfig.deleteOcrFilesFromDir(dir, ModelConfig.OCR_MODEL_TINY)
+        ModelConfig.deleteOcrFilesFromDir(dir, ModelConfig.OCR_MODEL_SMALL)
+
+        assertTrue("my_tiny_notes.txt must be preserved", tinyNotes.exists())
+        assertTrue("small_backup.txt must be preserved", smallBackup.exists())
+    }
 }

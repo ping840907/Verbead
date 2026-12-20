@@ -1,6 +1,7 @@
 package com.ping.verbead
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -115,9 +116,18 @@ class ImeSettingsActivity : AppCompatActivity() {
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) {
+    ) { granted ->
         updateAllStatus()
         updateCategorySummaries()
+        if (!granted && !ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.RECORD_AUDIO)) {
+            Toast.makeText(this, getString(R.string.toast_mic_permission_voice), Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private val cameraPermissionLauncher = registerForActivityResult(
@@ -411,6 +421,7 @@ class ImeSettingsActivity : AppCompatActivity() {
                 )
             }
 
+            if (isFinishing || isDestroyed) return@launch
             window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             btnImportModelsZip.isEnabled = true
             progressImportModels.visibility = View.GONE
@@ -625,10 +636,13 @@ class ImeSettingsActivity : AppCompatActivity() {
 
     private fun isAccessibilityServiceEnabled(): Boolean {
         if (VoiceAccessibilityService.isServiceRunning()) return true
+        val expected = ComponentName(this, VoiceAccessibilityService::class.java)
         val enabledServices = Settings.Secure.getString(
             contentResolver,
             Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
         ) ?: return false
-        return enabledServices.contains(packageName)
+        return enabledServices.split(":").any { entry ->
+            ComponentName.unflattenFromString(entry) == expected
+        }
     }
 }

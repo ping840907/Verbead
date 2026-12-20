@@ -147,6 +147,7 @@ class TtsSettingsActivity : AppCompatActivity() {
 
         // the system voice: always there, nothing to download
         val systemRoot = inflater.inflate(R.layout.item_tts_model, container, false)
+        com.ping.verbead.ui.GlassStage.skin(systemRoot)
         container.addView(systemRoot)
         val system = Card(null, systemRoot)
         systemRoot.findViewById<TextView>(R.id.tv_tts_model_name).setText(R.string.tts_system_voice_name)
@@ -163,6 +164,7 @@ class TtsSettingsActivity : AppCompatActivity() {
 
         for (model in TtsCatalog.models) {
             val root = inflater.inflate(R.layout.item_tts_model, container, false)
+            com.ping.verbead.ui.GlassStage.skin(root)
             container.addView(root)
             val card = Card(model, root)
             root.findViewById<TextView>(R.id.tv_tts_model_name).text = model.name
@@ -284,6 +286,10 @@ class TtsSettingsActivity : AppCompatActivity() {
             override fun onDone(utteranceId: Int) = finish()
             override fun onError(utteranceId: Int) = finish()
         }) { ok ->
+            if (previewEngine !== engine || isFinishing || isDestroyed) {
+                engine.shutdown()
+                return@init
+            }
             if (!ok) finish() else engine.speak(1, text, LanguageGuess.of(text), 1.0f)
         }
     }
@@ -310,6 +316,7 @@ class TtsSettingsActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             val bytes = withContext(Dispatchers.IO) { downloader.estimateTotalBytes(target) }
+            if (isFinishing || isDestroyed) return@launch
             card.download.isEnabled = true
             refresh()
             val size = if (bytes < 0) getString(R.string.common_size_unknown) else ModelDownloader.formatBytes(bytes)
@@ -333,6 +340,7 @@ class TtsSettingsActivity : AppCompatActivity() {
     }
 
     private fun beginDownload(engine: String) {
+        if (ModelDownloadState.active.value != null) return
         ModelDownloadService.start(this, engine)
         val card = cards[engine] ?: return
         card.download.text = getString(R.string.common_cancel_download)
@@ -348,9 +356,12 @@ class TtsSettingsActivity : AppCompatActivity() {
             .setMessage(R.string.tts_delete_message)
             .setPositiveButton(R.string.tts_btn_delete) { _, _ ->
                 HapticUtil.click(this)
+                stopPreview()
                 if (ModelConfig.selectedTtsEngine(this) == model.id) ModelConfig.setSelectedTtsEngine(this, TtsCatalog.SYSTEM)
-                ModelConfig.deleteTtsModel(this, model)
-                refresh()
+                lifecycleScope.launch {
+                    withContext(Dispatchers.IO) { ModelConfig.deleteTtsModel(this@TtsSettingsActivity, model) }
+                    if (!isFinishing && !isDestroyed) refresh()
+                }
             }
             .setNegativeButton(R.string.btn_cancel, null)
             .show()

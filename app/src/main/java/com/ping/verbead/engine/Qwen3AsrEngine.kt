@@ -21,6 +21,8 @@ class Qwen3AsrEngine(private val context: Context) : FinalEngine {
     }
 
     @Volatile private var recognizer: OfflineRecognizer? = null
+    @Volatile private var released = false
+    private val nativeLock = Any()
     private val loadMutex = Mutex()
     @Volatile override var loadedHotwords: String = ""
         private set
@@ -52,11 +54,12 @@ class Qwen3AsrEngine(private val context: Context) : FinalEngine {
                 return@withContext EngineLoadResult(false, error = "Tokenizer dir not found: $tokenizer")
 
             release()
+            released = false
 
             var lastError: Throwable? = null
             for (provider in ModelConfig.ASR_PROVIDER_PRIORITY) {
                 try {
-                    recognizer = OfflineRecognizer(
+                    val created = OfflineRecognizer(
                         config = OfflineRecognizerConfig(
                             featConfig  = FeatureConfig(
                                 sampleRate = ModelConfig.ASR_SAMPLE_RATE,
@@ -75,8 +78,21 @@ class Qwen3AsrEngine(private val context: Context) : FinalEngine {
                             ),
                         )
                     )
-                    loadedHotwords = hotwords
-                    activeProvider = provider
+                    val committed = synchronized(nativeLock) {
+                        if (released) {
+                            runCatching { created.release() }
+                            false
+                        } else {
+                            recognizer = created
+                            loadedHotwords = hotwords
+                            activeProvider = provider
+                            true
+                        }
+                    }
+                    if (!committed) {
+                        Log.i(TAG, "Load discarded because engine was released during init")
+                        return@withContext EngineLoadResult(false, error = "Released during load")
+                    }
                     Log.i(TAG, "Loaded — provider=$provider  threads=${ModelConfig.QWEN3_ASR_THREADS}  hotwords=${hotwords.lines().size} words")
                     return@withContext EngineLoadResult(true, provider = provider)
                 } catch (ex: Throwable) {
@@ -89,9 +105,13 @@ class Qwen3AsrEngine(private val context: Context) : FinalEngine {
     }
 
     override fun release() {
-        recognizer?.release()
-        recognizer = null
-        loadedHotwords = ""
+        synchronized(nativeLock) {
+            released = true
+            recognizer?.release()
+            recognizer = null
+            loadedHotwords = ""
+            activeProvider = "unknown"
+        }
     }
 
     override suspend fun transcribe(samples: FloatArray): String = withContext(Dispatchers.IO) {
@@ -111,7 +131,7 @@ class Qwen3AsrEngine(private val context: Context) : FinalEngine {
             }
         } catch (ex: Exception) {
             Log.e(TAG, "transcribe error: ${ex.message}", ex)
-            ""
+            throw ex
         }
     }
 }

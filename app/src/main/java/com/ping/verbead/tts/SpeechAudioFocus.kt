@@ -15,7 +15,10 @@ class SpeechAudioFocus(context: Context, private val onLost: () -> Unit) {
     private var request: AudioFocusRequest? = null
 
     private val listener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) onLost()
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            request = null
+            onLost()
+        }
         // a ducking request is ignored: speech should stay at full volume, and music ducks itself
     }
 

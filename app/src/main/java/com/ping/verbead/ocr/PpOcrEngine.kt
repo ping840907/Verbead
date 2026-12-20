@@ -54,14 +54,8 @@ class PpOcrEngine(private val context: Context) {
             val t0 = text0.trim()
             val t180 = text180.trim()
 
-            val cjk0 = t0.count { TextStitcher.isCjk(it) }
-            val cjk180 = t180.count { TextStitcher.isCjk(it) }
-
-            val alnum0 = t0.count { it.isLetterOrDigit() }
-            val alnum180 = t180.count { it.isLetterOrDigit() }
-
-            val valid0 = cjk0 + alnum0
-            val valid180 = cjk180 + alnum180
+            val valid0 = t0.count { TextStitcher.isCjk(it) || it.isLetterOrDigit() }
+            val valid180 = t180.count { TextStitcher.isCjk(it) || it.isLetterOrDigit() }
 
             // 1. If 180-deg candidate produced no valid characters, never adopt 180
             if (valid180 == 0) return false
@@ -121,15 +115,22 @@ class PpOcrEngine(private val context: Context) {
     private val detMutex = Mutex()
     private val recMutex = Mutex()
 
+    @Volatile
     private var litertEnv: Environment? = null
+    @Volatile
     private var loadedModel: String? = null
+    @Volatile
     private var modelName: String = ModelConfig.OCR_MODEL_SMALL
+    @Volatile
     private var modelDir: File? = null
     private val detNets = HashMap<String, Net>()
     private val recNets = HashMap<Int, Net>()
 
     // Optional Korean recognizer (second pass, see KoreanFallback). Its dictionary is read on first use.
+    @Volatile
     private var koreanDir: File? = null
+    @Volatile
+    private var loadedKoreanDir: File? = null
     private var koreanDict: List<String>? = null
     private var koreanBroken = false
     private val koreanNets = HashMap<Int, Net>()
@@ -141,7 +142,7 @@ class PpOcrEngine(private val context: Context) {
         private set
 
     val isReady: Boolean
-        get() = litertEnv != null && charDict.isNotEmpty()
+        get() = litertEnv != null && modelDir != null && charDict.isNotEmpty()
 
     /**
      * One fixed-shape LiteRT model with reusable input/output buffers. Tries the GPU first (compiled programs are
@@ -245,8 +246,23 @@ class PpOcrEngine(private val context: Context) {
     private suspend fun loadLocked(): Boolean = withContext(Dispatchers.IO) {
         try {
             val selected = ModelConfig.selectedOcrModel(context)
-            if (isReady && loadedModel == selected) return@withContext true
-            release()
+            val wantedKoreanDir = if (ModelConfig.isOcrKoreanEnabled(context)) ModelConfig.findOcrKoreanDir(context) else null
+            if (isReady && loadedModel == selected) {
+                if (loadedKoreanDir != wantedKoreanDir) {
+                    recMutex.withLock {
+                        koreanNets.values.forEach { it.close() }
+                        koreanNets.clear()
+                        koreanDict = null
+                        koreanDir = wantedKoreanDir
+                        loadedKoreanDir = wantedKoreanDir
+                        koreanBroken = false
+                        koreanFirst = false
+                    }
+                    Log.i(TAG, "PP-OCR Korean fallback updated: korean=${wantedKoreanDir != null}")
+                }
+                return@withContext true
+            }
+            releaseUnlocked()
             lastLoadError = null
 
             // 優先載入所選模型；若尚未備齊則回退至已備妥的任一模型（Tiny 或 Small）
@@ -262,19 +278,20 @@ class PpOcrEngine(private val context: Context) {
                 lastLoadError = "Dictionary is empty (${paths.dictPath})"
                 return@withContext false
             }
-            litertEnv = Environment.create(context)
             modelName = paths.model
             modelDir = File(paths.dir)
             loadedModel = paths.model
-            koreanDir = if (ModelConfig.isOcrKoreanEnabled(context)) ModelConfig.findOcrKoreanDir(context) else null
+            koreanDir = wantedKoreanDir
+            loadedKoreanDir = wantedKoreanDir
             koreanBroken = false
+            litertEnv = Environment.create(context)
             Log.i(TAG, "PP-OCR (LiteRT, ${paths.model}) ready from ${paths.dir}, dictionary size=${charDict.size}, korean=${koreanDir != null}")
             true
         } catch (e: Throwable) {
             val causeMsg = e.cause?.let { " [cause: ${it.javaClass.simpleName}: ${it.message}]" } ?: ""
             lastLoadError = "${e.javaClass.simpleName}: ${e.message ?: e.localizedMessage ?: "unknown error"}$causeMsg"
             Log.e(TAG, "Failed to load PP-OCR engine: $lastLoadError", e)
-            release()
+            releaseUnlocked()
             false
         }
     }
@@ -427,6 +444,7 @@ class PpOcrEngine(private val context: Context) {
      */
     suspend fun recognizeText(crop: Bitmap): String = withContext(Dispatchers.Default) {
         recMutex.withLock {
+            if (!isReady) return@withLock ""
             val origW = crop.width
             val origH = crop.height
             if (origW < 4 || origH < 4) return@withLock ""
@@ -718,7 +736,7 @@ class PpOcrEngine(private val context: Context) {
             val offsetY = (maxSliceH - slice.height) / 2
             canvas.drawBitmap(slice, curLeft.toFloat(), offsetY.toFloat(), null)
             curLeft += slice.width + charSpacing
-            slice.recycle()
+            if (slice !== crop) slice.recycle()
         }
 
         return outBitmap
@@ -849,24 +867,37 @@ class PpOcrEngine(private val context: Context) {
         }
     }
 
-    fun release() {
-        try {
-            detNets.values.forEach { it.close() }
-            recNets.values.forEach { it.close() }
-            koreanNets.values.forEach { it.close() }
-            litertEnv?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error closing PP-OCR engine resources", e)
+    suspend fun releaseAsync() = loadMutex.withLock {
+        releaseUnlocked()
+    }
+
+    private suspend fun releaseUnlocked() {
+        detMutex.withLock {
+            recMutex.withLock {
+                try {
+                    detNets.values.forEach { it.close() }
+                    recNets.values.forEach { it.close() }
+                    koreanNets.values.forEach { it.close() }
+                    litertEnv?.close()
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error closing PP-OCR engine resources", e)
+                }
+                detNets.clear()
+                recNets.clear()
+                koreanNets.clear()
+                koreanDict = null
+                koreanDir = null
+                loadedKoreanDir = null
+                koreanFirst = false
+                litertEnv = null
+                charDict.clear()
+                modelDir = null
+                loadedModel = null
+            }
         }
-        detNets.clear()
-        recNets.clear()
-        koreanNets.clear()
-        koreanDict = null
-        koreanDir = null
-        koreanFirst = false
-        litertEnv = null
-        charDict.clear()
-        modelDir = null
-        loadedModel = null
+    }
+
+    fun release() = kotlinx.coroutines.runBlocking {
+        releaseAsync()
     }
 }

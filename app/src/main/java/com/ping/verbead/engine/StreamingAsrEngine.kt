@@ -23,6 +23,8 @@ import java.io.File
 class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
 
     @Volatile private var recognizer: OnlineRecognizer? = null
+    @Volatile private var released = false
+    private val nativeLock = Any()
     private val loadMutex = Mutex()
 
     /** Provider that successfully initialized the recognizer, e.g. "cpu". */
@@ -54,11 +56,12 @@ class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
             }
 
             release()
+            released = false
 
             var lastError: Throwable? = null
             for (provider in model.providers) {
                 try {
-                    recognizer = OnlineRecognizer(
+                    val created = OnlineRecognizer(
                         config = OnlineRecognizerConfig(
                             featConfig = FeatureConfig(
                                 sampleRate = ModelConfig.ASR_SAMPLE_RATE,
@@ -84,7 +87,20 @@ class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
                             maxActivePaths = 4,
                         )
                     )
-                    activeProvider = provider
+                    val committed = synchronized(nativeLock) {
+                        if (released) {
+                            runCatching { created.release() }
+                            false
+                        } else {
+                            recognizer = created
+                            activeProvider = provider
+                            true
+                        }
+                    }
+                    if (!committed) {
+                        Log.i(TAG, "Load discarded because engine was released during init")
+                        return@withContext EngineLoadResult(false, error = "Released during load")
+                    }
                     Log.i(TAG, "Loaded — provider=$provider  threads=${model.threads}")
                     return@withContext EngineLoadResult(true, provider = provider)
                 } catch (ex: Throwable) {
@@ -97,9 +113,12 @@ class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
     }
 
     fun release() {
-        recognizer?.release()
-        recognizer = null
-        activeProvider = "unknown"
+        synchronized(nativeLock) {
+            released = true
+            recognizer?.release()
+            recognizer = null
+            activeProvider = "unknown"
+        }
     }
 
     private fun filesOf(): AsrModelFiles.Transducer? =

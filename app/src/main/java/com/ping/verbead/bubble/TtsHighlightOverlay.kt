@@ -7,6 +7,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.hardware.input.InputManager
+import android.os.Build
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -50,6 +52,7 @@ class TtsHighlightOverlay(
             gravity = Gravity.TOP or Gravity.LEFT
             x = 0
             y = 0
+            alpha = passThroughAlpha()
         }
         try {
             windowManager.addView(v, lp)
@@ -94,6 +97,7 @@ class TtsHighlightOverlay(
             onCancel()
         }
         lp.flags = FLAGS_TOUCHABLE
+        lp.alpha = 1f
         if (windowManager.isViewAdded(v)) runCatching { windowManager.updateViewLayout(v, lp) }
         v.invalidate()
     }
@@ -106,9 +110,18 @@ class TtsHighlightOverlay(
         v.onPick = null
         v.onCancel = null
         lp.flags = FLAGS_PASS_THROUGH
+        lp.alpha = passThroughAlpha()
         if (windowManager.isViewAdded(v)) runCatching { windowManager.updateViewLayout(v, lp) }
         v.invalidate()
     }
+
+    private fun passThroughAlpha(): Float =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val maxOpacity = context.getSystemService(InputManager::class.java)?.maximumObscuringOpacityForTouch ?: 0.8f
+            maxOpacity.coerceIn(0f, 1f)
+        } else {
+            1f
+        }
 
     fun detach() {
         val v = view ?: return

@@ -24,7 +24,13 @@ object UserDictionary {
 
     fun load(context: Context): Map<String, String> {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        val json = prefs.getString(KEY_ENTRIES, null) ?: return emptyMap()
+        val json = prefs.getString(KEY_ENTRIES, null)
+        if (json == null) {
+            if (!prefs.getBoolean(KEY_CLEANED_SEEDED, false)) {
+                prefs.edit().putBoolean(KEY_CLEANED_SEEDED, true).apply()
+            }
+            return emptyMap()
+        }
         val userMap = try {
             val obj = JSONObject(json)
             buildMap { obj.keys().forEach { k -> put(k, obj.getString(k)) } }
@@ -64,16 +70,17 @@ object UserDictionary {
         save(context, entries)
     }
 
-    /** Apply dictionary substitutions to [text], longest key first. */
+    /** Apply dictionary substitutions to [text] in a single pass, longest key first. */
     fun apply(text: String, entries: Map<String, String>): String {
         if (entries.isEmpty() || text.isEmpty()) return text
-        var result = text
-        entries.entries.sortedByDescending { it.key.length }.forEach { (from, to) ->
-            if (from != to && from.isNotEmpty()) {
-                result = result.replace(from, to)
-            }
+        val effective = entries.filter { (from, to) -> from.isNotEmpty() && from != to }
+        if (effective.isEmpty()) return text
+        val pattern = effective.keys
+            .sortedByDescending { it.length }
+            .joinToString("|") { Regex.escape(it) }
+        return Regex(pattern).replace(text) { match ->
+            effective[match.value] ?: match.value
         }
-        return result
     }
 
     private fun escapeCsvField(field: String): String {

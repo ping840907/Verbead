@@ -21,6 +21,11 @@ class TrackingWindowManager(private val base: WindowManager) : WindowManager by 
     /** 這個視窗是經由本管理器加入、且尚未移除。 */
     fun isAdded(view: View): Boolean = view in tracked
 
+    /** Syncs the paired Sea Glass glow window immediately after direct visibility changes. */
+    fun syncGlow(view: View) {
+        glows[view]?.syncAppearance()
+    }
+
     // WindowManager 的 default 方法不會被 Kotlin 委派轉發，必須逐一覆寫，否則會丟 UnsupportedOperationException
     @RequiresApi(Build.VERSION_CODES.R)
     override fun getCurrentWindowMetrics(): android.view.WindowMetrics = base.currentWindowMetrics
