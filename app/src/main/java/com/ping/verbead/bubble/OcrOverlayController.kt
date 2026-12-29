@@ -158,12 +158,12 @@ class OcrOverlayController(
             }
             ocrWindowView = null
         }
-        ocrWindowView = LayoutInflater.from(context).inflate(R.layout.layout_floating_ocr, null)
+        ocrWindowView = LayoutInflater.from(context).inflate(R.layout.layout_floating_ocr, null).also {
+            com.ping.verbead.ui.GlassStage.skin(it)
+        }
         val ocr = ocrWindowView ?: return
         (ocr.findViewById<View>(R.id.layout_ocr_root) as? com.ping.verbead.ui.GlassLinearLayout)?.refreshPanelStyle()
-        if (com.ping.verbead.util.AppTheme.isExpressive(context)) {
-            com.ping.verbead.ui.GlassStage.skin(ocr)
-        } else {
+        if (!com.ping.verbead.util.AppTheme.isExpressive(context)) {
             ocr.findViewById<View>(R.id.btn_ocr_shutter)?.setBackgroundResource(R.drawable.bg_shutter_btn)
         }
 

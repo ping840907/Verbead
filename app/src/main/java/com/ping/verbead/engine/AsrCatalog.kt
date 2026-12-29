@@ -39,7 +39,10 @@ enum class AsrLoader(val key: String) {
     DOLPHIN("dolphin"),
 
     /** Qwen3-ASR: has its own loader (conv frontend, tokenizer folder, hot words) */
-    QWEN3("qwen3");
+    QWEN3("qwen3"),
+
+    /** TinyASR (dkaraush/tinyasr): int4 .tzf model + silero_vad.onnx via native JNI */
+    TINYASR("tinyasr");
 
     companion object {
         fun parse(key: String): AsrLoader? = entries.firstOrNull { it.key == key.lowercase() }
@@ -328,6 +331,9 @@ object AsrModelFiles {
     /** A model that is one file plus its tokens (SenseVoice, Dolphin) */
     data class Single(val model: String, val tokens: String)
 
+    /** TinyASR: one .tzf model file plus silero_vad.onnx */
+    data class TinyAsr(val model: String, val vad: String)
+
     private fun pick(dir: File, prefix: String, exts: List<String>, mustContain: String? = null): File? {
         val files = dir.listFiles()?.filter { f ->
             f.isFile && f.length() > 0 && f.name.startsWith(prefix) &&
@@ -364,11 +370,21 @@ object AsrModelFiles {
         return Single(model.absolutePath, tokens.absolutePath)
     }
 
+    fun tinyAsr(dir: File, names: Map<String, String> = emptyMap()): TinyAsr? {
+        if (!dir.isDirectory) return null
+        val model = (if ("model" in names) named(dir, names["model"]) else {
+            named(dir, "model.tzf") ?: dir.listFiles()?.firstOrNull { it.isFile && it.length() > 0 && it.name.endsWith(".tzf") }
+        }) ?: return null
+        val vad = named(dir, names["vad"] ?: "silero_vad.onnx") ?: return null
+        return TinyAsr(model.absolutePath, vad.absolutePath)
+    }
+
     /** Whether the folder holds everything the model's loader needs (Qwen3 has its own check in [ModelConfig]). */
     fun isComplete(model: AsrModel, dir: File): Boolean = when (model.loader) {
         AsrLoader.ONLINE_TRANSDUCER, AsrLoader.OFFLINE_TRANSDUCER -> transducer(dir, model.fileNames) != null
         AsrLoader.MOONSHINE -> moonshine(dir) != null
         AsrLoader.SENSE_VOICE, AsrLoader.DOLPHIN -> single(dir, model.fileNames) != null
+        AsrLoader.TINYASR -> tinyAsr(dir, model.fileNames) != null
         AsrLoader.QWEN3 -> true
     }
 }

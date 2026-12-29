@@ -16,6 +16,7 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -92,9 +93,25 @@ class ModelDownloader(private val context: Context? = null) {
             } else {
                 val n = target.files.size
                 target.files.forEachIndexed { i, f ->
-                    downloadFile(f.url, File(dir, f.relativePath), f.sha256) { done, total ->
-                        val filePct = if (total > 0) (done * 100 / total).toInt() else 0
-                        onProgress(Progress(Stage.DOWNLOADING_FILE, (i * 100 + filePct) / n, current = i + 1, total = n))
+                    val dest = File(dir, f.relativePath)
+                    val isGzipped = f.url.endsWith(".gz", ignoreCase = true) && !f.relativePath.endsWith(".gz", ignoreCase = true)
+                    if (isGzipped) {
+                        val gzFile = File(dir, dest.name + ".gz")
+                        try {
+                            downloadFile(f.url, gzFile, f.sha256) { done, total ->
+                                val filePct = if (total > 0) (done * 90 / total).toInt() else 0
+                                onProgress(Progress(Stage.DOWNLOADING_FILE, (i * 100 + filePct) / n, current = i + 1, total = n))
+                            }
+                            onProgress(Progress(Stage.EXTRACTING, (i * 100 + 95) / n, current = i + 1, total = n, detail = dest.name))
+                            gunzipFile(gzFile, dest)
+                        } finally {
+                            gzFile.delete()
+                        }
+                    } else {
+                        downloadFile(f.url, dest, f.sha256) { done, total ->
+                            val filePct = if (total > 0) (done * 100 / total).toInt() else 0
+                            onProgress(Progress(Stage.DOWNLOADING_FILE, (i * 100 + filePct) / n, current = i + 1, total = n))
+                        }
                     }
                 }
             }
@@ -247,6 +264,31 @@ class ModelDownloader(private val context: Context? = null) {
             if (!tmp.renameTo(dest)) throw IOException("Failed to move downloaded file into place: $dest")
         } finally {
             conn.disconnect()
+        }
+    }
+
+    /** Decompresses a single `.gz` file into [dest] atomically via a `.tmp` staging file. */
+    private suspend fun gunzipFile(gzFile: File, dest: File) = withContext(Dispatchers.IO) {
+        dest.parentFile?.mkdirs()
+        val tmp = File(dest.parentFile, dest.name + ".tmp")
+        try {
+            GZIPInputStream(BufferedInputStream(gzFile.inputStream(), COPY_BUFFER_SIZE)).use { gzIn ->
+                FileOutputStream(tmp).use { out ->
+                    val buf = ByteArray(COPY_BUFFER_SIZE)
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val n = gzIn.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            if (tmp.length() == 0L) throw IOException("Decompressed file is empty: ${dest.name}")
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) throw IOException("Failed to move decompressed file into place: $dest")
+        } catch (ex: Throwable) {
+            tmp.delete()
+            throw ex
         }
     }
 

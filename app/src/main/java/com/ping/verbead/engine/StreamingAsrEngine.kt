@@ -20,7 +20,7 @@ import java.io.File
  * A streaming ("live") recognizer: text appears while the user speaks. Works for every [AsrMode.LIVE] model of the
  * catalog; the model decides where the files are and whether a language option is set on each stream.
  */
-class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
+class StreamingAsrEngine(private val context: Context, override val model: AsrModel) : LiveAsrEngine {
 
     @Volatile private var recognizer: OnlineRecognizer? = null
     @Volatile private var released = false
@@ -31,9 +31,9 @@ class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
     var activeProvider: String = "unknown"
         private set
 
-    fun isLoaded() = recognizer != null
+    override fun isLoaded() = recognizer != null
 
-    suspend fun load(): EngineLoadResult = loadMutex.withLock {
+    override suspend fun load(): EngineLoadResult = loadMutex.withLock {
         if (isLoaded()) return@withLock EngineLoadResult(true, provider = activeProvider)
         withContext(Dispatchers.IO) {
             val files = filesOf()
@@ -112,7 +112,7 @@ class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
         }
     }
 
-    fun release() {
+    override fun release() {
         synchronized(nativeLock) {
             released = true
             recognizer?.release()
@@ -128,6 +128,20 @@ class StreamingAsrEngine(private val context: Context, val model: AsrModel) {
         val stream = recognizer?.createStream() ?: return null
         for ((key, value) in model.streamOptions) stream.setOption(key, value)
         return stream
+    }
+
+    override fun createLiveStream(): LiveAsrStream? {
+        val s = createStream() ?: return null
+        return object : LiveAsrStream {
+            override fun acceptWaveform(samples: FloatArray) = this@StreamingAsrEngine.acceptWaveform(s, samples)
+            override fun isReady(): Boolean = this@StreamingAsrEngine.isReady(s)
+            override fun decode() = this@StreamingAsrEngine.decode(s)
+            override fun getResult(): String = this@StreamingAsrEngine.getResult(s)
+            override fun isEndpoint(): Boolean = this@StreamingAsrEngine.isEndpoint(s)
+            override fun reset() = this@StreamingAsrEngine.reset(s)
+            override fun inputFinished() = this@StreamingAsrEngine.inputFinished(s)
+            override fun release() = s.release()
+        }
     }
 
     fun acceptWaveform(stream: OnlineStream, samples: FloatArray) {

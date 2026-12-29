@@ -21,6 +21,7 @@ object FinalEngines {
         when (model.loader) {
             AsrLoader.QWEN3 -> Qwen3AsrEngine(context)
             AsrLoader.ONLINE_TRANSDUCER -> StreamingAsFinalEngine(context, model)
+            AsrLoader.TINYASR -> TinyAsrFinalEngine(context, model)
             else -> SherpaOfflineEngine(context, model)
         }
 }

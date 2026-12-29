@@ -8,7 +8,6 @@ import android.os.Handler
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
-import com.k2fsa.sherpa.onnx.OnlineStream
 import com.ping.verbead.R
 import com.ping.verbead.UserDictionary
 import com.ping.verbead.engine.AudioRecorder
@@ -16,9 +15,12 @@ import com.ping.verbead.engine.ModelConfig
 import com.ping.verbead.engine.AsrMode
 import com.ping.verbead.engine.AsrModel
 import com.ping.verbead.engine.FinalEngine
+import com.ping.verbead.engine.LiveAsrEngine
+import com.ping.verbead.engine.LiveAsrStream
+import com.ping.verbead.engine.LiveEngines
 import com.ping.verbead.engine.Qwen3AsrEngine
 import com.ping.verbead.engine.FinalEngines
-import com.ping.verbead.engine.StreamingAsrEngine
+import com.ping.verbead.engine.TinyAsrFinalEngine
 import com.ping.verbead.engine.VoicePreloadPolicy
 import com.ping.verbead.engine.lang.ScriptMode
 import com.ping.verbead.engine.lang.ZhTwProfile
@@ -75,11 +77,11 @@ class VoiceInputController(
     @Volatile
     private var isBusyWithEngines = false
     /** The engines of the two slots; rebuilt when the user picks other models (see [syncEngines]). */
-    private var liveEngine: StreamingAsrEngine? = null
+    private var liveEngine: LiveAsrEngine? = null
     private var finalEngine: FinalEngine? = null
     private var finalModel: AsrModel? = null
 
-    private var activeStream: OnlineStream? = null
+    private var activeStream: LiveAsrStream? = null
     private var recordingJob: Job? = null
     @Volatile
     var isRecording = false
@@ -269,7 +271,7 @@ class VoiceInputController(
     /** Makes the engines match the models the user picked: engines of models no longer selected are released. */
     private fun syncEngines(liveModel: AsrModel?, finalModel: AsrModel?) {
         val oldLive = if (liveEngine?.model?.id != liveModel?.id) {
-            liveEngine.also { liveEngine = liveModel?.let { m -> StreamingAsrEngine(context, m) } }
+            liveEngine.also { liveEngine = liveModel?.let { m -> LiveEngines.create(context, m) } }
         } else null
         val oldFinal = if (this.finalModel?.id != finalModel?.id) {
             finalEngine.also {
@@ -295,10 +297,10 @@ class VoiceInputController(
         }
     }
 
-    /** The final engine is not loaded yet, or (Qwen3) its hot words changed. */
+    /** The final engine is not loaded yet, or its hot words changed. */
     private fun finalNeedsLoad(): Boolean {
         val fe = finalEngine ?: return false
-        return !fe.isLoaded() || (fe is Qwen3AsrEngine && fe.loadedHotwords != buildHotwords())
+        return !fe.isLoaded() || ((fe is Qwen3AsrEngine || fe is TinyAsrFinalEngine) && fe.loadedHotwords != buildHotwords())
     }
 
     private fun preloadAndStart(dual: Boolean) {
@@ -347,7 +349,7 @@ class VoiceInputController(
     private fun startDualEngineRecording() {
         val xAsr = liveEngine ?: return
         val finalEngine = finalEngine ?: return
-        val stream = xAsr.createStream() ?: run {
+        val stream = xAsr.createLiveStream() ?: run {
             host.hidePreview()
             host.setState(State.IDLE)
             host.hideXButton()
@@ -377,11 +379,11 @@ class VoiceInputController(
                             onChunk = { chunk ->
                                 if (isAborted) return@recordStreaming
                                 audioBuffer.add(chunk.copyOf())
-                                xAsr.acceptWaveform(stream, chunk)
-                                while (xAsr.isReady(stream)) {
-                                    xAsr.decode(stream)
+                                stream.acceptWaveform(chunk)
+                                while (stream.isReady()) {
+                                    stream.decode()
                                 }
-                                val partial = xAsr.getResult(stream)
+                                val partial = stream.getResult()
                                 val combined = joinSegments(accumulatedXAsr, partial)
                                 if (combined.isNotBlank() && combined != lastStreamingText) {
                                     lastStreamingText = combined
@@ -392,12 +394,12 @@ class VoiceInputController(
                                         }
                                     }
                                 }
-                                if (xAsr.isEndpoint(stream)) {
+                                if (stream.isEndpoint()) {
                                     if (partial.isNotBlank()) {
                                         accumulatedXAsr = joinSegments(accumulatedXAsr, partial)
                                         livePreview.commit(partial)
                                     }
-                                    xAsr.reset(stream)
+                                    stream.reset()
                                 }
                             },
                             onRmsUpdate = { rms -> host.onRms(rms) }
@@ -405,13 +407,13 @@ class VoiceInputController(
                         isRecording = false
                         activeStream = null
                         if (isAborted) return@withContext reason to ""
-                        runCatching { xAsr.inputFinished(stream) }
+                        runCatching { stream.inputFinished() }
                         runCatching {
-                            while (xAsr.isReady(stream)) {
-                                xAsr.decode(stream)
+                            while (stream.isReady()) {
+                                stream.decode()
                             }
                         }
-                        val finalPartial = xAsr.getResult(stream).trim()
+                        val finalPartial = stream.getResult().trim()
                         reason to joinSegments(accumulatedXAsr, finalPartial).trim()
                     } finally {
                         activeStream = null
@@ -534,7 +536,7 @@ class VoiceInputController(
 
     private fun startStreamingRecording() {
         val engine = liveEngine ?: return
-        val stream = engine.createStream() ?: run {
+        val stream = engine.createLiveStream() ?: run {
             host.hidePreview()
             host.setState(State.IDLE)
             host.hideXButton()
@@ -562,11 +564,11 @@ class VoiceInputController(
                             silenceSeconds = ModelConfig.vadSilenceSeconds(context),
                             onChunk = { chunk ->
                                 if (isAborted) return@recordStreaming
-                                engine.acceptWaveform(stream, chunk)
-                                while (engine.isReady(stream)) {
-                                    engine.decode(stream)
+                                stream.acceptWaveform(chunk)
+                                while (stream.isReady()) {
+                                    stream.decode()
                                 }
-                                val partial = engine.getResult(stream)
+                                val partial = stream.getResult()
                                 val combined = joinSegments(accumulated, partial)
                                 if (combined.isNotBlank() && combined != lastShown) {
                                     lastShown = combined
@@ -577,12 +579,12 @@ class VoiceInputController(
                                         }
                                     }
                                 }
-                                if (engine.isEndpoint(stream)) {
+                                if (stream.isEndpoint()) {
                                     if (partial.isNotBlank()) {
                                         accumulated = joinSegments(accumulated, partial)
                                         livePreview.commit(partial)
                                     }
-                                    engine.reset(stream)
+                                    stream.reset()
                                 }
                             },
                             onRmsUpdate = { rms -> host.onRms(rms) }
@@ -590,13 +592,13 @@ class VoiceInputController(
                         isRecording = false
                         activeStream = null
                         if (isAborted) return@withContext reason to ""
-                        runCatching { engine.inputFinished(stream) }
+                        runCatching { stream.inputFinished() }
                         runCatching {
-                            while (engine.isReady(stream)) {
-                                engine.decode(stream)
+                            while (stream.isReady()) {
+                                stream.decode()
                             }
                         }
-                        val finalSegment = engine.getResult(stream).trim()
+                        val finalSegment = stream.getResult().trim()
                         reason to joinSegments(accumulated, finalSegment).trim()
                     } finally {
                         activeStream = null

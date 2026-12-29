@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,16 +91,60 @@ class GlassSeekBar @JvmOverloads constructor(
         minimumHeight = ((THUMB_DP + 14) * d).toInt()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val t = thumb ?: return
-        val center = t.bounds.exactCenterX() + paddingLeft - thumbOffset
+    internal fun syncMetrics() {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+        val s = paddingLeft.toFloat()
+        val e = (w - paddingRight).toFloat().coerceAtLeast(s)
+        val t = thumb
+        val center = if (t != null && !t.bounds.isEmpty) {
+            (t.bounds.exactCenterX() + paddingLeft - thumbOffset).coerceIn(s, e)
+        } else {
+            val minVal = if (android.os.Build.VERSION.SDK_INT >= 26) min else 0
+            val range = (max - minVal).coerceAtLeast(1)
+            val frac = ((progress - minVal).toFloat() / range).coerceIn(0f, 1f)
+            s + frac * (e - s)
+        }
         if (center != thumbCenterPx.floatValue) thumbCenterPx.floatValue = center
-        val s = paddingLeft + 0f
-        val e = (width - paddingRight).toFloat()
         if (s != trackStartPx.floatValue) trackStartPx.floatValue = s
         if (e != trackEndPx.floatValue) trackEndPx.floatValue = e
-        if (height.toFloat() != heightPx.floatValue) heightPx.floatValue = height.toFloat()
+        if (h.toFloat() != heightPx.floatValue) heightPx.floatValue = h.toFloat()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        syncMetrics()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        syncMetrics()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        syncMetrics()
+    }
+
+    override fun setProgress(progress: Int) {
+        super.setProgress(progress)
+        syncMetrics()
+    }
+
+    override fun setProgress(progress: Int, animate: Boolean) {
+        super.setProgress(progress, animate)
+        syncMetrics()
+    }
+
+    override fun setMax(max: Int) {
+        super.setMax(max)
+        syncMetrics()
+    }
+
+    override fun onDetachedFromWindow() {
+        heldState.value = false
+        super.onDetachedFromWindow()
     }
 
     override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
@@ -133,6 +178,7 @@ class GlassSeekFrame internal constructor(
 ) : FrameLayout(context) {
 
     private val glow = (GLOW_DP * resources.displayMetrics.density).toInt()
+    private val rebuild = mutableIntStateOf(0)
     private val glassView: ComposeView
 
     init {
@@ -156,10 +202,12 @@ class GlassSeekFrame internal constructor(
                     val h by bar.heightPx
                     val on by bar.enabledState
                     val held by bar.heldState
+                    val generation by rebuild
                     val (startDp, endDp, centerDp, midDp) = with(density) {
                         listOf(start.toDp(), end.toDp(), center.toDp(), (h / 2f).toDp())
                     }
 
+                    androidx.compose.runtime.key(generation) {
                     if (style == UiStyle.EXPRESSIVE) {
                         val trackH = 14.dp
                         val handleW by animateDpAsState(
@@ -300,6 +348,7 @@ class GlassSeekFrame internal constructor(
                             }
                         }
                     }
+                    }
                 }
             }
         }
@@ -311,11 +360,25 @@ class GlassSeekFrame internal constructor(
         )
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration?) {
+        super.onConfigurationChanged(newConfig)
+        rebuild.intValue++
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        bar.syncMetrics()
+        if (oldw != 0 || oldh != 0) rebuild.intValue++
+    }
+
     override fun onAttachedToWindow() {
         ensureOverlayOwners(this)
-        super.onAttachedToWindow()
         glassView.visibility = VISIBLE
+        super.onAttachedToWindow()
         ControlGlow.unclipAncestors(this)
+        bar.syncMetrics()
+        rebuild.intValue++
+        requestLayout()
     }
 
     override fun onDetachedFromWindow() {
@@ -333,6 +396,24 @@ class GlassSeekFrame internal constructor(
             MeasureSpec.makeMeasureSpec(w + 2 * glow, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(h + 2 * glow, MeasureSpec.EXACTLY)
         )
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (!isAttachedToWindow || glassView.visibility != VISIBLE) return
+        val w = right - left
+        val h = bottom - top
+        if (w <= 0 || h <= 0) return
+        val gw = w + 2 * glow
+        val gh = h + 2 * glow
+        if (glassView.measuredWidth != gw || glassView.measuredHeight != gh) {
+            glassView.measure(
+                MeasureSpec.makeMeasureSpec(gw, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(gh, MeasureSpec.EXACTLY)
+            )
+        }
+        glassView.layout(-glow, -glow, w + glow, h + glow)
+        bar.syncMetrics()
     }
 
     override fun setEnabled(enabled: Boolean) {

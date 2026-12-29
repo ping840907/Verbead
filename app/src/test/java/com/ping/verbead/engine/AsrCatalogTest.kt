@@ -53,7 +53,7 @@ class AsrCatalogTest {
     @Test fun filterByKindAndLanguage() {
         val none = { _: AsrModel -> false }
         val liveJa = AsrCatalog.filter(AsrMode.LIVE, "ja", none)
-        assertEquals(setOf("nemotron35", "nemotron35_160", "nemotron35_1120", "zipformer_multi8"), liveJa.map { it.id }.toSet())
+        assertEquals(setOf("nemotron35", "nemotron35_160", "nemotron35_1120", "zipformer_multi8", "tinyasr_ja"), liveJa.map { it.id }.toSet())
         val finalVi = AsrCatalog.filter(AsrMode.FINAL, "vi", none).map { it.id }
         assertTrue("moonshine_base_vi" in finalVi)
         assertTrue(AsrCatalog.QWEN3 in finalVi)
@@ -118,6 +118,34 @@ class AsrCatalogTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test fun findsTinyAsrFiles() {
+        val dir = createTempDir()
+        try {
+            File(dir, "model.tzf").writeText("x")
+            File(dir, "silero_vad.onnx").writeText("y")
+            val t = AsrModelFiles.tinyAsr(dir)!!
+            assertTrue(t.model.endsWith("model.tzf"))
+            assertTrue(t.vad.endsWith("silero_vad.onnx"))
+            File(dir, "silero_vad.onnx").delete()
+            assertNull(AsrModelFiles.tinyAsr(dir))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun tinyAsrWordJoiningAndLanguageMatching() {
+        val tokens = listOf(
+            TinyAsrUtil.WordToken("Hello,", join = false),
+            TinyAsrUtil.WordToken("world!", join = false),
+            TinyAsrUtil.WordToken("你", join = true),
+            TinyAsrUtil.WordToken("好", join = true),
+        )
+        assertEquals("Hello, world!你好", TinyAsrUtil.joinWords(tokens))
+        assertEquals("en", TinyAsrUtil.matchCode(listOf("en", "es", "it", "pt"), "en-US"))
+        assertEquals("zh", TinyAsrUtil.matchCode(listOf("zh"), "zh-TW"))
+        assertNull(TinyAsrUtil.matchCode(listOf("fr", "de"), "ja"))
     }
 
     @Test fun legacySettingsMigrateToTwoSlots() {
