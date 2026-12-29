@@ -2336,7 +2336,9 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             duration = durationMs
             interpolator = android.view.animation.LinearInterpolator()
             var cancelled = false
+            var endingEarly = false
             addUpdateListener { a ->
+                if (endingEarly) return@addUpdateListener
                 if (item.view.isAttachedToWindow) {
                     val f = a.animatedFraction
                     val t = f * (durationMs / 1000f)
@@ -2377,6 +2379,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
                             item.windowLayoutParams.y = finalY
                             windowManager.updateViewLayout(item.view, item.windowLayoutParams)
                         }
+                        endingEarly = true
                         a.end()
                         return@addUpdateListener
                     }
