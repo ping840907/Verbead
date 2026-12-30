@@ -584,6 +584,11 @@ Final: %2$s</string>
     <string name="asr_rec_in_use">In use</string>
     <string name="asr_preview_switch">Add a live model</string>
     <string name="asr_preview_hint">Shows text while you speak, then the final model settles it. Loads two models, so it uses more memory and battery.</string>
+    <string name="asr_candidate_picker_switch">Choose between results</string>
+    <string name="asr_candidate_picker_hint">When the live and final models disagree, show a card beside the bubble so you can pick one. Matching results are inserted right away.</string>
+    <string name="floating_candidates_title">Choose differing words</string>
+    <string name="floating_candidates_send">Send</string>
+    <string name="floating_candidates_omit">(omit)</string>
     <string name="settings_speech_filter_half_punct_title">Filter half-width punctuation</string>
     <string name="settings_speech_filter_half_punct_desc">Removes commas, periods, question marks, quotes and similar symbols. Decimal points and times such as 10:30 are kept</string>
     <string name="asr_mode_live_chip">Live · text while speaking</string>

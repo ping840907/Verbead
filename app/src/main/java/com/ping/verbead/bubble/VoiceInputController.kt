@@ -12,6 +12,7 @@ import com.ping.verbead.R
 import com.ping.verbead.UserDictionary
 import com.ping.verbead.engine.AudioRecorder
 import com.ping.verbead.engine.ModelConfig
+import com.ping.verbead.engine.AsrDiff
 import com.ping.verbead.engine.AsrMode
 import com.ping.verbead.engine.AsrModel
 import com.ping.verbead.engine.FinalEngine
@@ -59,6 +60,8 @@ class VoiceInputController(
         fun onRms(rms: Float)
         /** 辨識（與後處理）完成，交給泡泡填入 */
         fun onTranscribed(text: String)
+        /** 雙引擎產出有分歧的結果時交由使用者挑選分歧詞後送出 */
+        fun onCandidates(diff: AsrDiff.Result)
         fun untuckAnchor()
     }
 
@@ -460,7 +463,23 @@ class VoiceInputController(
                         inferenceLock.withLock { finalEngine.transcribe(combinedAudio) }
                     }
                     if (isAborted) return@launch
-                    host.onTranscribed(finalizeText(raw, finalModel))
+                    val finalText = finalizeText(raw, finalModel)
+                    if (ModelConfig.isCandidatePickerEnabled(context)) {
+                        val liveText = finalizeText(lastStreamingText, liveEngine?.model)
+                        val diff = AsrDiff.diff(
+                            primaryText = finalText,
+                            secondaryText = liveText,
+                            primaryLabel = finalModel?.name.orEmpty(),
+                            secondaryLabel = liveEngine?.model?.name.orEmpty(),
+                        )
+                        if (diff.hasDifferences) {
+                            host.onCandidates(diff)
+                        } else {
+                            host.onTranscribed(diff.assemble(IntArray(0)).ifBlank { finalText })
+                        }
+                    } else {
+                        host.onTranscribed(finalText)
+                    }
                 } catch (ex: Throwable) {
                     if (ex is kotlinx.coroutines.CancellationException || isAborted) return@launch
                     Log.e(TAG, "Qwen3 batch inference failed: ${ex.message}", ex)

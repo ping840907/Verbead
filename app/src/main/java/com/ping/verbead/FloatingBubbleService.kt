@@ -58,11 +58,13 @@ import com.ping.verbead.bubble.OcrOverlayController
 import com.ping.verbead.bubble.BubblePulseController
 import com.ping.verbead.bubble.BubbleXButtonController
 import com.ping.verbead.bubble.BubblePreviewController
+import com.ping.verbead.bubble.CandidatePickerController
 import com.ping.verbead.bubble.BubblePhysics
 import com.ping.verbead.bubble.BubblePosition
 import com.ping.verbead.bubble.BubbleDeleteZoneController
 import com.ping.verbead.bubble.BubbleShakeDetector
 import com.ping.verbead.bubble.FloatingBubbleItem
+import com.ping.verbead.engine.AsrDiff
 import com.ping.verbead.engine.ModelConfig
 
 import com.ping.verbead.engine.ModelDownloadState
@@ -187,6 +189,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             override fun hidePulse() = hidePulseView()
             override fun onRms(rms: Float) = onAudioRmsUpdate(rms)
             override fun onTranscribed(text: String) = onTranscriptionDone(text)
+            override fun onCandidates(diff: AsrDiff.Result) = onCandidatesReady(diff)
             override fun untuckAnchor() = untuckAnchorBubble()
         })
     }
@@ -207,6 +210,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
     // Auxiliary overlay controllers
     private lateinit var bubblePreviewController: BubblePreviewController
+    private lateinit var candidatePickerController: CandidatePickerController
     private lateinit var bubblePulseController: BubblePulseController
     private lateinit var bubbleXButtonController: BubbleXButtonController
     private var isRestoringSnapshot = false
@@ -252,6 +256,15 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
     private fun repositionOverlays() {
         if (::overlays.isInitialized) overlays.reposition()
+        if (::candidatePickerController.isInitialized && candidatePickerController.isActive) {
+            val anchor = currentAnchorBubble
+            candidatePickerController.updatePosition(
+                anchorY = anchor?.windowLayoutParams?.y ?: windowLayoutParams.y,
+                isDockedOnRight = anchor?.isDockedOnRight ?: isDockedOnRight,
+                screenWidth = getScreenWidth(),
+                safeBottom = getSafeBottom()
+            )
+        }
     }
 
     private var dragOriginX = 0f
@@ -545,6 +558,20 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             windowManager = windowManager,
             themedCtx = themedCtx,
             scope = scope
+        )
+        candidatePickerController = CandidatePickerController(
+            context = themedCtx,
+            windowManager = windowManager,
+            listener = object : CandidatePickerController.Listener {
+                override fun onCandidateSelected(text: String) {
+                    onTranscriptionDone(text)
+                }
+                override fun onCandidatesDismissed() {
+                    hideXButton()
+                    setState(State.IDLE)
+                    checkAndHideBubbleIfKeyboardClosed(animate = true)
+                }
+            }
         )
 
         ocrOverlayController = OcrOverlayController(
@@ -2014,6 +2041,10 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             hideXButton()
             setState(State.IDLE)
         }
+        if (::candidatePickerController.isInitialized && candidatePickerController.isActive) {
+            candidatePickerController.dismiss(animated = true, notifyListener = false)
+            hideXButton()
+        }
         when (item.mode) {
             MODE_VOICE -> {
                 overlays.closeAll()
@@ -2456,6 +2487,9 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         // without this check a ✕ pressed during the next recording undid the old text and left that
         // recording running in the background.
         when {
+            ::candidatePickerController.isInitialized && candidatePickerController.isActive -> {
+                candidatePickerController.dismiss(animated = true, notifyListener = true)
+            }
             isUndoMode() -> {
                 isRestoringSnapshot = true
                 try {
@@ -2869,6 +2903,20 @@ class FloatingBubbleService : Service(), LifecycleOwner {
 
     private fun captureScreenForOcr() {
         captureScreen { bmp -> ocrOverlayController.showScreenSnapshot(bmp) }
+    }
+
+    private fun onCandidatesReady(diff: AsrDiff.Result) {
+        hidePreviewText()
+        setState(State.IDLE)
+        showXButton()
+        val anchor = currentAnchorBubble
+        candidatePickerController.show(
+            diff = diff,
+            anchorY = anchor?.windowLayoutParams?.y ?: windowLayoutParams.y,
+            isDockedOnRight = anchor?.isDockedOnRight ?: isDockedOnRight,
+            screenWidth = getScreenWidth(),
+            safeBottom = getSafeBottom()
+        )
     }
 
     private fun onTranscriptionDone(text: String) {
@@ -3345,6 +3393,9 @@ class FloatingBubbleService : Service(), LifecycleOwner {
         if (::bubblePreviewController.isInitialized) {
             bubblePreviewController.refreshStyle()
         }
+        if (::candidatePickerController.isInitialized) {
+            candidatePickerController.refreshStyle()
+        }
     }
 
     override fun onDestroy() {
@@ -3393,6 +3444,7 @@ class FloatingBubbleService : Service(), LifecycleOwner {
             safely("xButton") { if (::bubbleXButtonController.isInitialized) bubbleXButtonController.destroy() }
             safely("pulse") { if (::bubblePulseController.isInitialized) bubblePulseController.destroy() }
             safely("preview") { if (::bubblePreviewController.isInitialized) bubblePreviewController.destroy() }
+            safely("candidates") { if (::candidatePickerController.isInitialized) candidatePickerController.destroy() }
             if (::bubbleView.isInitialized) removeOverlay("bubble", bubbleView)
         } finally {
             scope.cancel()

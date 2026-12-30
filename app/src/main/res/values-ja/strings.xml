@@ -568,6 +568,11 @@
     <string name="asr_rec_in_use">使用中</string>
     <string name="asr_preview_switch">リアルタイムモデルを併用</string>
     <string name="asr_preview_hint">話している間は文字を表示し、話し終えると確定モデルが仕上げます。モデルを2つ読み込むため、メモリとバッテリーを多く使います。</string>
+    <string name="asr_candidate_picker_switch">結果が異なる場合に選択</string>
+    <string name="asr_candidate_picker_hint">リアルタイムと確定モデルの結果が違うとき、バブル横に候補カードを表示します。一致するときはそのまま入力します。</string>
+    <string name="floating_candidates_title">異なる語句を選択</string>
+    <string name="floating_candidates_send">送信</string>
+    <string name="floating_candidates_omit">（省略）</string>
     <string name="settings_speech_filter_half_punct_title">半角の句読点を除去</string>
     <string name="settings_speech_filter_half_punct_desc">半角のコンマ、ピリオド、疑問符、引用符などを自動で除去します。小数点や 10:30 のような時刻は残ります</string>
     <string name="asr_mode_live_chip">リアルタイム・話しながら表示</string>

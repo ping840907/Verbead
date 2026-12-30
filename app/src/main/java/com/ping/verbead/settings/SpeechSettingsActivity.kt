@@ -64,6 +64,8 @@ class SpeechSettingsActivity : AppCompatActivity() {
     // Live-text switch (voice preferences card)
     private lateinit var switchPreview: GlassSwitch
     private lateinit var layoutPreviewToggle: View
+    private lateinit var switchCandidatePicker: GlassSwitch
+    private lateinit var layoutCandidatePickerToggle: View
     private var renderingPreview = false
 
     private var filterMode: AsrMode? = null
@@ -176,6 +178,8 @@ class SpeechSettingsActivity : AppCompatActivity() {
 
         switchPreview = findViewById(R.id.switch_asr_preview)
         layoutPreviewToggle = findViewById(R.id.layout_preview_toggle)
+        switchCandidatePicker = findViewById(R.id.switch_candidate_picker)
+        layoutCandidatePickerToggle = findViewById(R.id.layout_candidate_picker_toggle)
         // the list starts with the models for the user's language; the language button shows all of them
         filterLanguage = ModelConfig.asrPrimaryLanguage(this)
         layoutPreviewToggle.setOnClickListener { switchPreview.toggle() }
@@ -183,6 +187,12 @@ class SpeechSettingsActivity : AppCompatActivity() {
             if (renderingPreview) return@setOnCheckedChangeListener
             HapticUtil.click(this)
             onPreviewToggled(checked)
+        }
+        layoutCandidatePickerToggle.setOnClickListener { switchCandidatePicker.toggle() }
+        switchCandidatePicker.setOnCheckedChangeListener { _, checked ->
+            if (renderingPreview) return@setOnCheckedChangeListener
+            HapticUtil.click(this)
+            ModelConfig.setCandidatePickerEnabled(this, checked)
         }
 
         layoutPreferExternalAudioToggle = findViewById(R.id.layout_prefer_external_audio_toggle)
@@ -378,7 +388,10 @@ class SpeechSettingsActivity : AppCompatActivity() {
     private fun renderPreviewToggle() {
         renderingPreview = true
         try {
-            switchPreview.isChecked = ModelConfig.isDualModelEnabled(this)
+            val dual = ModelConfig.isDualModelEnabled(this)
+            switchPreview.isChecked = dual
+            layoutCandidatePickerToggle.visibility = if (dual) View.VISIBLE else View.GONE
+            switchCandidatePicker.isChecked = ModelConfig.isCandidatePickerEnabled(this)
         } finally {
             renderingPreview = false
         }

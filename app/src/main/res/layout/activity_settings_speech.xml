@@ -281,6 +281,47 @@
                             android:layout_height="wrap_content" />
                     </LinearLayout>
 
+                    <!-- 雙引擎結果不同時跳出候選選擇卡 -->
+                    <LinearLayout
+                        android:id="@+id/layout_candidate_picker_toggle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:background="?attr/selectableItemBackground"
+                        android:clickable="true"
+                        android:focusable="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="16dp"
+                        android:paddingVertical="10dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="12dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/Verbead.Text.Title"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="@string/asr_candidate_picker_switch"
+                                android:textSize="14sp" />
+
+                            <TextView
+                                style="@style/Verbead.Text.Caption"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="@string/asr_candidate_picker_hint" />
+                        </LinearLayout>
+
+                        <com.ping.verbead.ui.GlassSwitch
+                            android:id="@+id/switch_candidate_picker"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content" />
+                    </LinearLayout>
+
                     <!-- Preload the speech model in the background -->
                     <LinearLayout
                         android:id="@+id/layout_preload_toggle"

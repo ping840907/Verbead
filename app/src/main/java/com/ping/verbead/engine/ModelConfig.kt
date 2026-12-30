@@ -186,6 +186,20 @@ object ModelConfig {
         if (!enabled && readyAsrModel(context, AsrMode.FINAL) != null) setAsrModel(context, AsrMode.LIVE, null)
     }
 
+    private const val KEY_CANDIDATE_PICKER = "dual_candidate_picker"
+
+    /**
+     * When both live and final models are active and produce different text, show a floating
+     * candidate picker so the user can choose which result to insert.
+     */
+    fun isCandidatePickerEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREF_ASR_MODELS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CANDIDATE_PICKER, true)
+
+    fun setCandidatePickerEnabled(context: Context, enabled: Boolean) =
+        context.getSharedPreferences(PREF_ASR_MODELS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_CANDIDATE_PICKER, enabled).apply()
+
     /** Puts a model to use: next to the other slot when the live-text option is on, else in place of it. */
     fun selectAsrModel(context: Context, model: AsrModel) {
         setAsrModel(context, model.mode, model.id)

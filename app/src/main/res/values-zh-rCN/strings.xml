@@ -568,6 +568,11 @@
     <string name="asr_rec_in_use">使用中</string>
     <string name="asr_preview_switch">搭配即时模型</string>
     <string name="asr_preview_hint">说话时先显示文字，说完再由整句模型定稿。需同时加载两个模型，更耗内存与电量。</string>
+    <string name="asr_candidate_picker_switch">识别不同时自选结果</string>
+    <string name="asr_candidate_picker_hint">当即时模型与整句模型结果不同时，在悬浮球旁显示候选卡片由你决定；两者一致时直接填入。</string>
+    <string name="floating_candidates_title">挑选分歧词</string>
+    <string name="floating_candidates_send">发送</string>
+    <string name="floating_candidates_omit">（省略）</string>
     <string name="settings_speech_filter_half_punct_title">过滤半角标点符号</string>
     <string name="settings_speech_filter_half_punct_desc">自动去除英文逗号、句点、问号、引号等半角符号；小数点与 10:30 这类时间会保留</string>
     <string name="asr_mode_live_chip">即时・边说边显示</string>
